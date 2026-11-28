@@ -169,14 +169,16 @@ async def _pace() -> None:
 
 def _idempotent(method: str) -> bool:
     """POST is not retried. A retry can publish a second ad, send a second
-    message, or store a second picture after the first request already landed."""
-    return method in {"GET", "HEAD", "PUT", "DELETE"}
+    message, or store a second picture after the first request already landed.
+    DELETE is not retried either: after a timeout or a 5xx the ad may already be
+    gone, and the caller is told to check rather than to send it again."""
+    return method in {"GET", "HEAD", "PUT"}
 
 
 async def send(method: str, url: str, *, params=None, json_body=None, content=None,
                files=None, content_type: Optional[str] = None, account=None) -> httpx.Response:
-    """Send one call and return the response. Idempotent methods retry timeouts
-    and 429/5xx. POST does not."""
+    """Send one call and return the response. GET, HEAD and PUT retry timeouts
+    and 429/5xx. POST and DELETE do not."""
     method = method.upper()
     headers = _auth_headers(account=account, gateway=url.startswith(GATEWAY_URL))
     if content_type:

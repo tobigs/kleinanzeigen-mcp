@@ -337,3 +337,59 @@ async def test_an_update_without_a_location_is_refused(ka, call, signed_in):
     with pytest.raises(ToolFailed, match="location id"):
         await call("update_listing", ad_id=7, title="Neu")
     assert all(request.method == "GET" for request in ka.requests)
+
+
+async def test_a_failed_delete_is_not_retried_and_says_to_check_first(ka, call, signed_in):
+    ka.on(API, "/api/users/42/ads/7.json", detail(7, "Bike"))
+    deletes = {"n": 0}
+
+    def busy(request):
+        deletes["n"] += 1
+        return httpx.Response(503, text="<message>busy</message>")
+
+    def slow(request):
+        deletes["n"] += 1
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    for answer in (busy, slow):
+        deletes["n"] = 0
+        ka.on(API, "/api/users/42/ads/7", lambda request, answer=answer: (
+            detail(7, "Bike") if request.method == "GET" else answer(request)))
+        with pytest.raises(ToolFailed, match="may have gone through. Check get_my_listings"):
+            await approved(call, "delete_listing", ad_id=7)
+        assert deletes["n"] == 1
+
+    ka.on(API, "/api/users/42/ads/7", lambda request: (
+        detail(7, "Bike") if request.method == "GET" else httpx.Response(404)))
+    with pytest.raises(ToolFailed) as missing:
+        await approved(call, "delete_listing", ad_id=7)
+    assert "may have gone through" not in str(missing.value)
+
+
+async def test_an_ambiguous_create_or_message_says_to_check_first(ka, call, signed_in):
+    def slow(request):
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    ka.on(API, "/api/ads/metadata/225.json", PC)
+    ka.on(API, "/api/users/42/ads.json", slow)
+    with pytest.raises(ToolFailed, match="ReadTimeout.*may have gone through. Check get_my_listings"):
+        await approved(call, "create_listing", **_listing())
+
+    ka.on(GATEWAY, "/messagebox/api/users/42/conversations/c1", httpx.Response(502))
+    with pytest.raises(ToolFailed, match="may have gone through. Check the thread with get_messages"):
+        await approved(call, "send_message", text="Ja", conversation_id="c1")
+    ka.on(API, "/api/users/42/conversations", slow)
+    with pytest.raises(ToolFailed, match="may have gone through. Check your inbox with get_messages"):
+        await approved(call, "send_message", text="Hallo", ad_id=7, contact_name="Max")
+    assert len([request for request in ka.requests if request.method == "POST"]) == 3
+
+
+async def test_a_conversation_id_is_letters_digits_dash_and_underscore(ka, call, signed_in):
+    ka.on(GATEWAY, "/messagebox/api/users/42/conversations/", {"messages": []})
+    assert (await call("get_messages", conversation_id="ab_C-9"))["id"] == "ab_C-9"
+    for bad in ("..", "a.b", "a/b", "a%2Fb", "a b", "a?x=1", "ä"):
+        with pytest.raises(ToolFailed, match="letters, digits"):
+            await call("get_messages", conversation_id=bad)
+        with pytest.raises(ToolFailed, match="letters, digits"):
+            await call("send_message", text="Ja", conversation_id=bad)
+    assert len(ka.requests) == 1

@@ -12,6 +12,7 @@ Versand).
 
 import hashlib
 import os
+import re
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Optional, Union
@@ -507,11 +508,30 @@ def _ad_id(value) -> str:
     return text
 
 
+_PATH_ID = re.compile(r"[A-Za-z0-9_-]+")
+
+
 def _path_id(value, name: str) -> str:
     text = str(value).strip()
-    if not text or any(ch in text for ch in "/\\?&#"):
-        raise ToolError(f"{name} has an unexpected character.")
+    if not _PATH_ID.fullmatch(text):
+        raise ToolError(f"{name} may only contain letters, digits, '_' and '-'.")
     return text
+
+
+async def _send_once(what: str, check: str, method: str, url: str, **kwargs) -> httpx.Response:
+    """A call that is not retried. When the answer is a timeout, a dropped
+    connection or a 5xx, the write may still have landed, so say that and
+    what to check instead of inviting a blind retry."""
+    hint = f"The {what} may have gone through. {check} before trying again."
+    try:
+        return await api.send(method, url, **kwargs)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code < 500:
+            raise
+        raise ToolError(
+            f"{api.upstream_message(exc.response.status_code, what, exc.response.text)}. {hint}") from exc
+    except httpx.TransportError as exc:
+        raise ToolError(f"No clear answer from Kleinanzeigen for the {what} ({type(exc).__name__}). {hint}") from exc
 
 
 async def _schema(category_id: int) -> dict:
@@ -648,8 +668,8 @@ async def create_listing(
     held = confirmation.hold(confirm_token, "create_listing", {"user": user.user_id, **fields}, preview)
     if held:
         return held
-    response = await api.send(
-        "POST", f"{api.BASE_URL}/users/{user.user_id}/ads.json",
+    response = await _send_once(
+        "listing", "Check get_my_listings", "POST", f"{api.BASE_URL}/users/{user.user_id}/ads.json",
         content=build_ad_xml(fields).encode("utf-8"), content_type="application/xml; charset=utf-8",
         account=user,
     )
@@ -808,7 +828,8 @@ async def delete_listing(ad_id: int, *, confirm_token: Optional[str] = None) -> 
     held = confirmation.hold(confirm_token, "delete_listing", {"user": user.user_id, "id": target}, preview)
     if held:
         return held
-    await api.send("DELETE", f"{api.BASE_URL}/users/{user.user_id}/ads/{target}", account=user)
+    await _send_once("delete", "Check get_my_listings", "DELETE",
+                     f"{api.BASE_URL}/users/{user.user_id}/ads/{target}", account=user)
     return {"status": "deleted", "id": target}
 
 
@@ -1027,8 +1048,8 @@ async def send_message(
         held = confirmation.hold(confirm_token, "send_message", {"user": user.user_id, **preview}, preview)
         if held:
             return held
-        await api.send(
-            "POST",
+        await _send_once(
+            "message", "Check the thread with get_messages", "POST",
             f"{api.GATEWAY_URL}/messagebox/api/users/{user.user_id}/conversations/{target}",
             json_body={"message": body}, account=user,
         )
@@ -1039,8 +1060,9 @@ async def send_message(
     held = confirmation.hold(confirm_token, "send_message", {"user": user.user_id, **preview}, preview)
     if held:
         return held
-    response = await api.send(
-        "POST", f"{api.BASE_URL}/users/{user.user_id}/conversations",
+    response = await _send_once(
+        "message", "Check your inbox with get_messages", "POST",
+        f"{api.BASE_URL}/users/{user.user_id}/conversations",
         json_body={"message": body, "adId": int(target), "contactName": name}, account=user,
     )
     conversation = None

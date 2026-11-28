@@ -101,8 +101,11 @@ client. Delete, pause and activate read the ad first so the preview names it.
 Create, and an update of price or attributes, read the posting schema first so an invalid attribute fails
 before any token is issued.
 
-POST is not retried. A retry can publish a second ad, send a second message,
-or store a second picture. GET, PUT and DELETE retry timeouts and HTTP 429/5xx,
+POST and DELETE are not retried. A retry can publish a second ad, send a
+second message, or store a second picture. When a create, a message or a delete
+times out or gets a 5xx, the tool says it may have gone through and to check
+`get_my_listings` or `get_messages` before trying again. GET and PUT retry
+timeouts and HTTP 429/5xx,
 with the same backoff search already uses. Every call, including those retries,
 waits at least 0.4 seconds after the previous one.
 
