@@ -285,7 +285,7 @@ directories it may read.
 |---|---|
 | `get_my_listings` | Your ads, paused ones included |
 | `create_listing` | Publish one ad. Required fields come from that category's posting schema |
-| `update_listing` | Send only the fields you pass. Read the ad afterwards |
+| `update_listing` | Change the fields you pass. The ad is read first and sent back whole, so everything else stays. The preview shows old and new values |
 | `pause_listing` / `activate_listing` | Take an ad offline, or put it back |
 | `delete_listing` | Permanent delete |
 | `upload_images` | Upload JPEG, PNG, GIF or WebP and return hosted URLs |

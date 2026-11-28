@@ -18,7 +18,7 @@ limitation column.
 |---|---|---|---|---|
 | `get_my_listings` | partial | user token | `GET /api/users/{id}/ads.json` → 401, "Authentication is mandatory for /users resource" | Not called with a real token. The response shape is the same ads collection search uses. The request asks for the app's `_in` field list so paused ads still carry status, price and pictures |
 | `create_listing` | partial | user token | `POST /api/users/{id}/ads.json` → 401. `GET /api/ads/metadata/{category}.json` → 200 for categories 192, 225 and 173 | The XML body follows that schema and was not submitted live, so a 2xx create is not confirmed |
-| `update_listing` | partial | user token | `PUT /api/users/{id}/ads/{adId}.json` → 401 | Only the fields you pass are sent. Whether Kleinanzeigen keeps the ones you leave out was not verified. Read the ad after an update |
+| `update_listing` | partial | user token | `PUT /api/users/{id}/ads/{adId}.json` → 401 | Read-modify-write: the tool GETs `/api/users/{id}/ads/{adId}.json`, applies your changes and PUTs the whole ad (title, description, contact name, email, phone, poster and ad type, category, location, price, every picture link and every attribute), so a full-replace PUT keeps what you did not change. The preview shows old and new values. Shipping options and buy-now are not in the posting schema, so they are not sent back; the preview lists them under `not_resent` when the ad has them. An ad read back without a location id is refused. Not submitted live, so whether title and description round-trip without re-escaping was not verified |
 | `delete_listing` | partial | user token | `DELETE /api/users/{id}/ads/{adId}` → 401 | The route exists. A real delete was not performed. A `confirm_token` from the preview is required, and the tool reads the ad first so the preview shows its title |
 | `pause_listing` | partial | user token | `PUT /api/users/{id}/ads/paused/{adId}.json` → 401 | The route exists. A real pause was not performed |
 | `activate_listing` | partial | user token | `PUT /api/users/{id}/ads/active/{adId}.json` → 401 | The route exists. A real activation was not performed |
@@ -98,7 +98,7 @@ file changed after the preview is refused. The model is told to pass the token
 only after the user explicitly approved that exact preview. The token cannot
 prove that a person read it, so leave the account tools on "ask" in your
 client. Delete, pause and activate read the ad first so the preview names it.
-Create and update read the posting schema first so an invalid attribute fails
+Create, and an update of price or attributes, read the posting schema first so an invalid attribute fails
 before any token is issued.
 
 POST is not retried. A retry can publish a second ad, send a second message,

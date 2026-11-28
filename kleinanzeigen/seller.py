@@ -328,8 +328,13 @@ def _xml(parts: list) -> str:
 
 
 def build_ad_xml(fields: dict) -> str:
-    """The create body. Latitude and longitude are left out: the live schema
-    marks them write=unsupported, and the location id carries the place."""
+    """The whole ad document, for create and for the full-replace update.
+    Latitude and longitude are left out: the live schema marks them
+    write=unsupported, and the location id carries the place.
+
+    ``pictures`` (each a list of ``(rel, href)`` links, as read from an ad)
+    wins over ``picture_urls`` (new uploads, sent as one XXL link each). An
+    attribute value may be a list, for an ad that already holds several."""
     parts = []
     if fields.get("title"):
         parts.append(f"<ad:title>{escape(fields['title'])}</ad:title>")
@@ -355,50 +360,144 @@ def build_ad_xml(fields: dict) -> str:
         if fields.get("price") is not None:
             price.append(f"<types:amount>{escape(fields['price'])}</types:amount>")
         parts.append("<ad:price>" + "".join(price) + "</ad:price>")
+    links = fields.get("pictures")
+    if links is None:
+        links = [[("XXL", url)] for url in fields.get("picture_urls") or []]
     pictures = "".join(
-        f"<pic:picture><pic:link rel=\"XXL\" href={quoteattr(url)}/></pic:picture>"
-        for url in fields.get("picture_urls") or []
+        "<pic:picture>"
+        + "".join(f"<pic:link rel={quoteattr(rel)} href={quoteattr(href)}/>" for rel, href in picture)
+        + "</pic:picture>"
+        for picture in links
     )
-    if fields.get("picture_urls"):
+    if links or fields.get("pictures") is not None:
+        # an update that read the ad always says which pictures it keeps
         parts.append(f"<pic:pictures>{pictures}</pic:pictures>")
     attrs = "".join(
-        f"<attr:attribute name={quoteattr(key)}><attr:value>{escape(value)}</attr:value></attr:attribute>"
-        for key, value in fields.get("attributes", {}).items()
+        f"<attr:attribute name={quoteattr(key)}>"
+        + "".join(f"<attr:value>{escape(item)}</attr:value>" for item in ([value] if isinstance(value, str) else value))
+        + "</attr:attribute>"
+        for key, value in (fields.get("attributes") or {}).items()
     )
     if fields.get("attributes"):
         parts.append(f"<attr:attributes>{attrs}</attr:attributes>")
     return _xml(parts)
 
 
-def build_update_xml(changes: dict) -> str:
-    """Only the fields the caller passed. Whether omitted fields stay on the ad
-    was not verified live, so the tool says so before it sends this."""
-    parts = []
-    for tag, key in (("title", "title"), ("description", "description")):
+def _scalar(ad: dict, key: str) -> Optional[str]:
+    value = api.unwrap(ad.get(key))
+    return None if value is None or value == "" else str(value)
+
+
+def _location_of(ad: dict) -> Optional[str]:
+    node = (ad.get("locations") or {}).get("location")
+    if isinstance(node, list):
+        node = node[0] if node else None
+    location_id = node.get("id") if isinstance(node, dict) else None
+    if isinstance(location_id, dict):
+        location_id = api.unwrap(location_id)
+    return str(location_id) if str(location_id or "").isdigit() else None
+
+
+def ad_fields(ad: dict, email: Optional[str]) -> dict:
+    """Every field the create body carries, read back from one of your ads, so
+    a full-replace PUT sends them unchanged."""
+    price = ad.get("price") if isinstance(ad.get("price"), dict) else {}
+    amount = api.unwrap(price.get("amount"))
+    poster_type = _scalar(ad, "poster-type")
+    if poster_type is None and _scalar(ad, "seller-account-type") in {"PRIVATE", "COMMERCIAL"}:
+        poster_type = _scalar(ad, "seller-account-type")
+    pictures = []
+    for picture in _as_list((ad.get("pictures") or {}).get("picture")):
+        links = [(str(link.get("rel") or "XXL"), str(link["href"]))
+                 for link in _as_list(picture.get("link")) if link.get("href")]
+        if links:
+            pictures.append(links)
+    attributes = {}
+    for attr in _as_list((ad.get("attributes") or {}).get("attribute")):
+        values = [str(item["value"]) for item in _as_list(attr.get("value")) if item.get("value") is not None]
+        if attr.get("name") and values:
+            attributes[str(attr["name"])] = values
+    return {
+        "title": _scalar(ad, "title"),
+        "description": _scalar(ad, "description"),
+        "contact_name": _scalar(ad, "contact-name"),
+        "email": _scalar(ad, "email") or email,
+        "phone": _scalar(ad, "phone"),
+        "poster_type": poster_type,
+        "ad_type": _scalar(ad, "ad-type"),
+        "category_id": str(_category_of(ad)),
+        "location_id": _location_of(ad),
+        "price_type": api.unwrap(price.get("price-type")),
+        "price": None if amount is None or amount == "" else _amount(amount),
+        "pictures": pictures,
+        "attributes": attributes,
+    }
+
+
+def merge_update(current: dict, changes: dict) -> dict:
+    """``current`` (from ``ad_fields``) with ``changes`` applied. New
+    ``picture_urls`` replace the pictures; attributes are changed one by one."""
+    merged = dict(current)
+    for key in ("title", "description"):
         if key in changes:
-            parts.append(f"<ad:{tag}>{escape(changes[key])}</ad:{tag}>")
-    if "price_type" in changes or "price" in changes:
-        price = []
-        if changes.get("price_type"):
-            price.append(
-                f"<types:price-type><types:value>{escape(changes['price_type'])}</types:value></types:price-type>"
-            )
-        if changes.get("price") is not None and changes.get("price_type") != "FREE":
-            price.append(f"<types:amount>{escape(changes['price'])}</types:amount>")
-        parts.append("<ad:price>" + "".join(price) + "</ad:price>")
+            merged[key] = changes[key]
+    if "price_type" in changes:
+        merged["price_type"] = changes["price_type"]
+        merged["price"] = changes["price"]
     if "picture_urls" in changes:
-        pictures = "".join(
-            f"<pic:picture><pic:link rel=\"XXL\" href={quoteattr(url)}/></pic:picture>"
-            for url in changes["picture_urls"]
-        )
-        parts.append(f"<pic:pictures>{pictures}</pic:pictures>")
+        merged["pictures"] = [[("XXL", url)] for url in changes["picture_urls"]]
     if "attributes" in changes:
-        attrs = "".join(
-            f"<attr:attribute name={quoteattr(key)}><attr:value>{escape(value)}</attr:value></attr:attribute>"
-            for key, value in changes["attributes"].items()
-        )
-        parts.append(f"<attr:attributes>{attrs}</attr:attributes>")
-    return _xml(parts)
+        merged["attributes"] = {**current["attributes"], **changes["attributes"]}
+    return merged
+
+
+def _best_link(links: list) -> str:
+    by_rel = dict(links)
+    return by_rel.get("XXL") or by_rel.get("extraLarge") or by_rel.get("large") or links[0][1]
+
+
+def _one(values):
+    if values is None:
+        return None
+    return values[0] if len(values) == 1 else values
+
+
+def update_diff(current: dict, changes: dict) -> dict:
+    """Old and new value of every changed field, for the preview."""
+    diff = {}
+    for key in ("title", "description"):
+        if key in changes:
+            diff[key] = {"old": current[key], "new": changes[key]}
+    if "price_type" in changes:
+        diff["price"] = {
+            "old": {"price_type": current["price_type"], "amount": current["price"]},
+            "new": {"price_type": changes["price_type"], "amount": changes["price"]},
+        }
+    if "picture_urls" in changes:
+        diff["picture_urls"] = {"old": [_best_link(links) for links in current["pictures"]],
+                                "new": changes["picture_urls"]}
+    if "attributes" in changes:
+        diff["attributes"] = {name: {"old": _one(current["attributes"].get(name)), "new": value}
+                              for name, value in changes["attributes"].items()}
+    return diff
+
+
+# Fields an ad can carry that the posting schema does not list, so the update
+# body cannot send them back. Named in the preview when the ad has them.
+_NOT_RESENT = ("shipping-options", "buy-now")
+
+
+def _not_resent(ad: dict) -> list:
+    out = []
+    for key in _NOT_RESENT:
+        node = ad.get(key)
+        if key == "shipping-options":
+            present = bool(_as_list((node or {}).get("shipping-option")))
+        else:
+            present = isinstance(node, dict) and node.get("selected") == "true"
+        if present:
+            out.append(key)
+    return out
 
 
 def _ad_id(value) -> str:
@@ -522,20 +621,16 @@ async def create_listing(
     phone: Optional[str] = None,
     confirm_token: Optional[str] = None,
 ) -> dict:
-    """Publish one ad. Call without ``confirm_token`` first: that posts
-    nothing and returns a preview and a token. Show the preview to the user and
-    pass the token, with the same arguments, only after they explicitly approve
-    this exact ad.
-
-    Required fields are whatever that category's posting schema marks required.
-    ``price_type`` is SPECIFIED_AMOUNT, PLEASE_CONTACT or FREE when the category
-    has a price. ``attributes`` maps a schema key to one value. ``picture_urls``
-    come from ``upload_images``.
+    """Publish one ad. Required fields are whatever that category's posting
+    schema marks required. ``price_type`` is SPECIFIED_AMOUNT, PLEASE_CONTACT or
+    FREE when the category has a price. ``attributes`` maps a schema key to one
+    value. ``picture_urls`` come from ``upload_images``.
+    Call without ``confirm_token`` first for a preview and a token; pass the
+    token back with the same arguments only after the user explicitly approves.
 
     Args:
         category: Category id or name.
         location_id: From ``search_locations``.
-        confirm_token: From the preview, once the user approved it.
     """
     user = await account.require_account()
     category_id = categories.resolve(category)
@@ -578,15 +673,15 @@ async def update_listing(
     picture_urls: Optional[list[str]] = None,
     confirm_token: Optional[str] = None,
 ) -> dict:
-    """Change one of your ads. Only the fields you pass are sent. Keeping the
-    fields you leave out was not verified live, so read the ad afterwards.
-    Call without ``confirm_token`` first: that sends nothing and returns a
-    preview and a token. Pass the token, with the same arguments, only after
-    the user explicitly approves this exact change.
+    """Change one of your ads. The ad is read and sent back whole with only
+    the fields you pass changed; category, location, contact, pictures and
+    other attributes stay. ``picture_urls`` replaces all pictures. The preview
+    shows old and new values.
+    Call without ``confirm_token`` first for a preview and a token; pass the
+    token back with the same arguments only after the user explicitly approves.
 
     Args:
         ad_id: One of your ad ids.
-        confirm_token: From the preview, once the user approved it.
     """
     user = await account.require_account()
     target = _ad_id(ad_id)
@@ -599,10 +694,18 @@ async def update_listing(
         changes["picture_urls"] = _picture_urls(picture_urls)
     if (price is None) != (price_type is None):
         raise ToolError("Pass price and price_type together.")
+    if price is None and attributes is None and not changes:
+        raise ToolError("Pass at least one of title, description, price, attributes, picture_urls.")
+    # The PUT replaces the whole ad, so it is built from the ad as it is now.
+    ad = await _owned_ad(user, target)
+    current = ad_fields(ad, user.email)
+    if not current["title"] or not current["location_id"]:
+        raise ToolError(
+            "The ad as read back has no title or no location id, so a complete update body cannot "
+            "be built. Change this ad on kleinanzeigen.de instead.")
     unverified = []
     if price is not None or attributes is not None:
-        current = await _owned_ad(user, target)
-        schema = await _schema(_category_of(current))
+        schema = await _schema(int(current["category_id"]))
         if price is not None:
             if not schema["price_required"]:
                 raise ToolError("This category's posting schema has no price.")
@@ -616,9 +719,18 @@ async def update_listing(
             if not checked:
                 raise ToolError("attributes is empty. Omit it to leave attributes unchanged.")
             changes["attributes"] = checked
-    if not changes:
-        raise ToolError("Pass at least one of title, description, price, attributes, picture_urls.")
-    preview = {"id": target, "changes": sorted(changes), "keeps_omitted_fields": "not verified live"}
+    preview = {
+        "id": target,
+        "title": current["title"],
+        "changes": update_diff(current, changes),
+        "keeps_omitted_fields": "read from the ad and sent back unchanged",
+    }
+    missing = _not_resent(ad)
+    if missing:
+        preview["not_resent"] = missing
+        preview["warning"] = (
+            "The ad has " + " and ".join(missing) + ", which the posting schema does not list and "
+            "the update body cannot carry. Whether Kleinanzeigen keeps them was not verified.")
     if unverified:
         preview["unverified_attributes"] = unverified
     held = confirmation.hold(
@@ -627,8 +739,8 @@ async def update_listing(
         return held
     await api.send(
         "PUT", f"{api.BASE_URL}/users/{user.user_id}/ads/{target}.json",
-        content=build_update_xml(changes).encode("utf-8"), content_type="application/xml; charset=utf-8",
-        account=user,
+        content=build_ad_xml(merge_update(current, changes)).encode("utf-8"),
+        content_type="application/xml; charset=utf-8", account=user,
     )
     result = {"status": "updated", "id": target, "fields": sorted(changes)}
     if unverified:
@@ -657,38 +769,33 @@ async def _state_change(ad_id: int, state: str, action: str, confirm_token: Opti
 
 async def pause_listing(ad_id: int, *, confirm_token: Optional[str] = None) -> dict:
     """Take one of your ads offline. Reversible with ``activate_listing``.
-    Call without ``confirm_token`` first: that sends nothing and returns a
-    preview and a token. Pass the token only after the user explicitly approves
-    pausing this ad.
+    Call without ``confirm_token`` first for a preview and a token; pass the
+    token back with the same arguments only after the user explicitly approves.
 
     Args:
         ad_id: One of your ad ids.
-        confirm_token: From the preview, once the user approved it.
     """
     return await _state_change(ad_id, "PAUSED", "pause_listing", confirm_token)
 
 
 async def activate_listing(ad_id: int, *, confirm_token: Optional[str] = None) -> dict:
-    """Put a paused ad back online. Call without ``confirm_token`` first: that
-    sends nothing and returns a preview and a token. Pass the token only after
-    the user explicitly approves activating this ad.
+    """Put a paused ad back online.
+    Call without ``confirm_token`` first for a preview and a token; pass the
+    token back with the same arguments only after the user explicitly approves.
 
     Args:
         ad_id: One of your ad ids.
-        confirm_token: From the preview, once the user approved it.
     """
     return await _state_change(ad_id, "ACTIVE", "activate_listing", confirm_token)
 
 
 async def delete_listing(ad_id: int, *, confirm_token: Optional[str] = None) -> dict:
-    """Permanently delete one of your ads; a deleted ad cannot be activated
-    again. Call without ``confirm_token`` first: that deletes nothing and
-    returns a preview and a token. Pass the token only after the user
-    explicitly approves deleting this ad.
+    """Permanently delete one of your ads; it cannot be activated again.
+    Call without ``confirm_token`` first for a preview and a token; pass the
+    token back with the same arguments only after the user explicitly approves.
 
     Args:
         ad_id: One of your ad ids.
-        confirm_token: From the preview, once the user approved it.
     """
     user = await account.require_account()
     target = _ad_id(ad_id)
@@ -752,15 +859,13 @@ def _picture_href(payload: dict) -> str:
 
 async def upload_images(paths: list[str], *, confirm_token: Optional[str] = None) -> dict:
     """Upload JPEG, PNG, GIF or WebP files and return their hosted URLs for
-    ``create_listing``. The upload itself needs no user token. Set
-    ``KA_UPLOAD_ROOTS`` to limit which directories may be read. Call without
-    ``confirm_token`` first: that uploads nothing and returns a preview and a
-    token. Pass the token, with the same paths, only after the user explicitly
-    approves uploading these files.
+    ``create_listing``. Needs no user token. ``KA_UPLOAD_ROOTS`` limits which
+    directories may be read.
+    Call without ``confirm_token`` first for a preview and a token; pass the
+    token back with the same arguments only after the user explicitly approves.
 
     Args:
         paths: Local image files, at most 10.
-        confirm_token: From the preview, once the user approved it.
     """
     if not paths:
         raise ToolError("Pass at least one image path.")
@@ -900,18 +1005,17 @@ async def send_message(
     contact_name: Optional[str] = None,
     confirm_token: Optional[str] = None,
 ) -> dict:
-    """Reply in a thread, or write the first message on an ad. Messages that
-    contain a phone number or email may be refused by Kleinanzeigen; that
-    refusal is returned as-is. Call without ``confirm_token`` first: that sends
-    nothing and returns a preview and a token. Pass the token, with the same
-    arguments, only after the user explicitly approves this exact message.
+    """Reply in a thread, or write the first message on an ad. Kleinanzeigen
+    may refuse a message with a phone number or email; that refusal is
+    returned as-is.
+    Call without ``confirm_token`` first for a preview and a token; pass the
+    token back with the same arguments only after the user explicitly approves.
 
     Args:
         text: The message.
         conversation_id: Reply in this thread.
         ad_id: Start a thread on this ad instead of replying.
         contact_name: Required with ``ad_id``. Your name on the message.
-        confirm_token: From the preview, once the user approved it.
     """
     user = await account.require_account()
     body = _message_text(text)

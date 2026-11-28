@@ -4,7 +4,7 @@ import httpx
 import pytest
 
 from conftest import ToolFailed
-from samples import ad, detail, picture, posting_metadata, search
+from samples import ad, attribute, detail, picture, posting_metadata, search, wrapped
 
 pytestmark = pytest.mark.anyio
 
@@ -141,13 +141,12 @@ async def test_update_pause_activate_and_delete_need_a_token(ka, call, signed_in
     ka.on(API, "/api/users/42/ads/7.json", detail(7, "Bike"))
     preview = await call("update_listing", ad_id=7, title="Neu")
     assert preview["status"] == "confirmation_required"
-    assert preview["keeps_omitted_fields"] == "not verified live"
-    assert ka.requests == []
+    assert preview["changes"] == {"title": {"old": "Bike", "new": "Neu"}}
+    assert all(request.method == "GET" for request in ka.requests)
     updated = await call("update_listing", ad_id=7, title="Neu", confirm_token=preview["confirm_token"])
     assert updated["fields"] == ["title"]
     put = ka.sent("/api/users/42/ads/7.json")[-1]
     assert put.method == "PUT" and "<ad:title>Neu</ad:title>" in put.content.decode()
-    assert "price" not in put.content.decode()
 
     paused = await call("pause_listing", ad_id=7)
     assert paused["status"] == "confirmation_required" and paused["title"] == "Bike"
@@ -241,3 +240,100 @@ async def test_a_failed_later_upload_reports_the_urls_already_stored(ka, call, t
     with pytest.raises(ToolFailed, match="Already stored"):
         await approved(call, "upload_images", paths=[str(first), str(second)])
     assert calls["n"] == 2
+
+
+# One of your ads as the account route returns it: every field the update has
+# to send back, so a test can see which ones a full-replace PUT would drop.
+def _full_ad():
+    full = ad(7, "Grafikkarte", price=80, description="Wie neu", category="225", attributes=[
+        attribute("pc_zubehoer_software.art", "Art", "grafikkarten", "Grafikkarten"),
+        attribute("pc_zubehoer_software.versand", "Versand", "ja", "Ja"),
+    ])
+    full.update({"email": {"value": "a@b.de"}, "phone": {"value": "0151"}, "poster-type": {"value": "PRIVATE"}})
+    return wrapped("ad", full)
+
+
+def _kept(body, *, title="Grafikkarte", amount="80.00", art="grafikkarten"):
+    """Assert the PUT body still carries every field of ``_full_ad``."""
+    assert f"<ad:title>{title}</ad:title>" in body
+    assert "<ad:description>Wie neu</ad:description>" in body
+    assert '<cat:category id="225"/>' in body
+    assert '<loc:locations><loc:location id="3331"/></loc:locations>' in body
+    assert "<ad:contact-name>Max</ad:contact-name>" in body
+    assert "<ad:email>a@b.de</ad:email>" in body and "<ad:phone>0151</ad:phone>" in body
+    assert "<ad:poster-type><ad:value>PRIVATE</ad:value></ad:poster-type>" in body
+    assert "<ad:ad-type><ad:value>OFFERED</ad:value></ad:ad-type>" in body
+    assert f"<types:amount>{amount}</types:amount>" in body
+    for i in range(2):
+        assert f"images/7-{i}?rule=$_59.AUTO" in body and f"images/7-{i}?rule=$_1.AUTO" in body
+    assert ('<attr:attribute name="pc_zubehoer_software.art">'
+            f"<attr:value>{art}</attr:value></attr:attribute>") in body
+    assert ('<attr:attribute name="pc_zubehoer_software.versand">'
+            "<attr:value>ja</attr:value></attr:attribute>") in body
+
+
+@pytest.fixture
+def full_ad(ka, signed_in):
+    ka.on(API, "/api/ads/metadata/225.json", posting_metadata(attributes=[
+        ("pc_zubehoer_software.art", "required", [("grafikkarten", "Grafikkarten"), ("speicher", "Speicher")]),
+        ("pc_zubehoer_software.versand", "required", [("ja", "Ja"), ("nein", "Nein")]),
+    ]))
+    ka.on(API, "/api/users/42/ads/7.json", lambda request: (
+        _full_ad() if request.method == "GET" else httpx.Response(204)))
+    return ka
+
+
+def _put_body(ka):
+    puts = [request for request in ka.sent("/api/users/42/ads/7.json") if request.method == "PUT"]
+    assert len(puts) == 1
+    return puts[0].content.decode()
+
+
+async def test_a_title_only_update_puts_the_whole_ad(full_ad, call):
+    preview = await call("update_listing", ad_id=7, title="Neu & gut")
+    assert preview["changes"] == {"title": {"old": "Grafikkarte", "new": "Neu & gut"}}
+    assert preview["keeps_omitted_fields"] == "read from the ad and sent back unchanged"
+    await approved(call, "update_listing", ad_id=7, title="Neu & gut")
+    body = _put_body(full_ad)
+    _kept(body, title="Neu &amp; gut")
+    assert "<types:value>SPECIFIED_AMOUNT</types:value>" in body
+
+
+async def test_a_price_only_update_puts_the_whole_ad(full_ad, call):
+    preview = await call("update_listing", ad_id=7, price=65, price_type="VB")
+    assert preview["changes"] == {"price": {
+        "old": {"price_type": "SPECIFIED_AMOUNT", "amount": "80.00"},
+        "new": {"price_type": "PLEASE_CONTACT", "amount": "65.00"},
+    }}
+    await approved(call, "update_listing", ad_id=7, price=65, price_type="VB")
+    body = _put_body(full_ad)
+    _kept(body, amount="65.00")
+    assert "<types:value>PLEASE_CONTACT</types:value>" in body and "SPECIFIED_AMOUNT" not in body
+
+
+async def test_an_attribute_only_update_puts_the_whole_ad(full_ad, call):
+    preview = await call("update_listing", ad_id=7, attributes={"pc_zubehoer_software.art": "speicher"})
+    assert preview["changes"] == {"attributes": {
+        "pc_zubehoer_software.art": {"old": "grafikkarten", "new": "speicher"}}}
+    await approved(call, "update_listing", ad_id=7, attributes={"pc_zubehoer_software.art": "speicher"})
+    body = _put_body(full_ad)
+    _kept(body, art="speicher")
+    assert "grafikkarten" not in body
+
+
+async def test_an_update_names_pictures_and_shipping_it_cannot_resend(ka, call, signed_in):
+    ka.on(API, "/api/users/42/ads/7.json", detail(7, "Bike"))
+    preview = await call("update_listing", ad_id=7, picture_urls=["https://img.kleinanzeigen.de/new"])
+    old = preview["changes"]["picture_urls"]["old"]
+    assert len(old) == 2 and old[0].endswith("7-0?rule=$_59.AUTO")
+    assert preview["changes"]["picture_urls"]["new"] == ["https://img.kleinanzeigen.de/new"]
+    assert preview["not_resent"] == ["shipping-options"]
+
+
+async def test_an_update_without_a_location_is_refused(ka, call, signed_in):
+    broken = ad(7, "Bike")
+    del broken["locations"]
+    ka.on(API, "/api/users/42/ads/7.json", wrapped("ad", broken))
+    with pytest.raises(ToolFailed, match="location id"):
+        await call("update_listing", ad_id=7, title="Neu")
+    assert all(request.method == "GET" for request in ka.requests)

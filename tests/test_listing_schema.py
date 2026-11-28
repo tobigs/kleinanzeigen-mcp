@@ -95,8 +95,18 @@ def test_a_dependent_model_is_checked_only_when_the_schema_lists_it():
         fields(PHONE, attributes={"phones.brand": "apple", "phones.model": "galaxy"})
 
 
-def test_an_update_sends_only_the_fields_it_was_given():
-    xml = seller.build_update_xml({"title": "Neu", "picture_urls": []})
-    assert "<ad:title>Neu</ad:title>" in xml
-    assert "<pic:pictures></pic:pictures>" in xml
-    assert "<ad:price>" not in xml and "<loc:" not in xml
+def test_an_update_body_is_the_whole_ad_with_the_change_applied():
+    current = {
+        "title": "Alt", "description": "Text", "contact_name": "Max", "email": "a@b.de", "phone": None,
+        "poster_type": "PRIVATE", "ad_type": "OFFERED", "category_id": "225", "location_id": "3331",
+        "price_type": "SPECIFIED_AMOUNT", "price": "10.00",
+        "pictures": [[("large", "https://img.kleinanzeigen.de/a?rule=1"), ("XXL", "https://img.kleinanzeigen.de/a")]],
+        "attributes": {"pc_zubehoer_software.art": ["grafikkarten"], "multi": ["x", "y"]},
+    }
+    xml = seller.build_ad_xml(seller.merge_update(current, {"title": "Neu"}))
+    assert "<ad:title>Neu</ad:title>" in xml and "<ad:description>Text</ad:description>" in xml
+    assert '<loc:location id="3331"/>' in xml and 'id="225"' in xml and "10.00" in xml
+    assert 'rel="large" href="https://img.kleinanzeigen.de/a?rule=1"' in xml
+    assert "<attr:value>x</attr:value><attr:value>y</attr:value>" in xml
+    cleared = seller.build_ad_xml(seller.merge_update(current, {"picture_urls": []}))
+    assert "<pic:pictures></pic:pictures>" in cleared and "Alt" in cleared

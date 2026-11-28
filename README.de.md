@@ -292,6 +292,10 @@ Tool. Ein Token gilt einmal, nur für genau diese Aktion mit genau diesen
 Argumenten, und läuft nach 10 Minuten ab. `upload_images` braucht kein Benutzer-Token.
 `KA_UPLOAD_ROOTS` begrenzt die Verzeichnisse, aus denen gelesen werden darf.
 
+`update_listing` liest die Anzeige zuerst und schickt sie vollständig zurück,
+nur mit den übergebenen Feldern geändert; die Vorschau zeigt alten und neuen
+Wert.
+
 Die Werkzeuge sind `get_my_listings`, `create_listing`, `update_listing`,
 `pause_listing`, `activate_listing`, `delete_listing`, `upload_images`,
 `get_messages` und `send_message`. Grenzen und die gemessenen Statuscodes
