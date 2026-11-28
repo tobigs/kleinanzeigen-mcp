@@ -8,7 +8,7 @@
 ## 1. Executive Summary (User Approval Contract)
 
 - **Problem Statement:** The server can search Kleinanzeigen and read public ads. It cannot show or change the ads and messages of the account that is signed in.
-- **Proposed Product Behavior:** Ten account tools: list your ads, create, update, pause, activate and delete one, upload pictures, and read or send messages. A write called without a token returns a preview and a short-lived, single-use `confirm_token` and changes nothing; it runs only when the same call comes back with that token after the user approved. Sign-in is the normal browser login. The server never types a password and never tries to get past a CAPTCHA.
+- **Proposed Product Behavior:** Nine account tools: list your ads, create, update, pause, activate and delete one, upload pictures, and read or send messages. A write called without a token returns a preview and a short-lived, single-use `confirm_token` and changes nothing; it runs only when the same call comes back with that token after the user approved. Sign-in is the normal browser login. The server never types a password and never tries to get past a CAPTCHA.
 - **Scope & Non-Goals:** Your own account only. No renewal, no watchlist, no browser automation, no action on someone else's ads. Where a live signed-in success was not observed, the tool still calls the route that answered 401 and the limitation is documented.
 - **Product-Level Trade-offs:** Update is read-modify-write: it reads the ad, applies the fields you name and PUTs the whole document, so a full-replace PUT keeps category, location, contact fields, pictures and every other attribute. The preview shows old and new values. Shipping options and buy-now are not in the posting schema, so the body cannot carry them; the preview names them when the ad has them. Message sending does not silence the site's phone and email warnings, so some messages will be refused. Picture upload works with the app credential alone, which is how the API behaved.
 
@@ -29,7 +29,7 @@ is the list of what was verified.
 - `kleinanzeigen/api.py` keeps the app credential, adds the account header, paces every call, and retries only idempotent methods.
 - `kleinanzeigen/account.py` reads the env or the token file, refreshes an Auth0 token, and resolves the numeric user id from `GET /users/{email}/profile.json`.
 - `kleinanzeigen/login.py` builds the authorize URL and exchanges the code the browser landed on. The verifier stays in the token file, not in the chat.
-- `kleinanzeigen/seller.py` parses posting metadata, builds the ad XML, and implements the ten tools. `kleinanzeigen/server.py` registers them and marks reads and writes with different tool hints.
+- `kleinanzeigen/seller.py` parses posting metadata, builds the ad XML, and implements the nine tools. `kleinanzeigen/server.py` registers them and marks reads and writes with different tool hints.
 - Account calls on the API host send `X-ECG-Authorization-User: email=<email>,access=<token>` plus the existing Basic credential. The message gateway sends `Authorization: Bearer` and the same user header.
 - Create and update XML uses the eBay Classifieds namespaces and the same builder; update fills it from the ad it just read. Coordinates are omitted because the schema marks them write-unsupported.
 

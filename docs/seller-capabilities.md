@@ -26,7 +26,7 @@ limitation column.
 | `get_messages` | partial | user token | `GET /messagebox/api/users/{id}/conversations` → 401. `GET .../conversations/{id}` → 401 | Both a missing token and a wrong token came back as an empty 401, so which header the gateway checks was not distinguishable. This tool uses GET. It does not call the PUT other clients use to open a thread, because that PUT also marks the thread loaded |
 | `send_message` | partial | user token | `POST .../conversations/{id}` on the gateway → 401. `POST /api/users/{id}/conversations` → 401 | Bodies were not submitted. The first-contact body is `{"message", "adId", "contactName"}`, which is the shape published app clients send. Query flags that suppress phone-number and email warnings are not sent, so Kleinanzeigen can still refuse those messages |
 
-Login, which the tools need and which is not itself one of the ten tools:
+Login, which the tools need and which is not itself one of the nine tools:
 
 | Step | Support | Evidence |
 |---|---|---|
@@ -118,7 +118,7 @@ Public search does not attach the user token, even when the environment has one.
   that id.
 - Password login, CAPTCHA solving, and TLS or browser impersonation. If a
   network blocks this client, the call fails.
-- A browser bot. None of the ten tools was a 404, so there is no gap here that
+- A browser bot. None of the nine tools was a 404, so there is no gap here that
   a browser has to fill. If a route disappears later, the person can do that
   one action on kleinanzeigen.de themselves. An automated browser would still
   have to stop at a login challenge or a CAPTCHA, and this repository does not
