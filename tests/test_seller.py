@@ -33,6 +33,14 @@ def signed_out(monkeypatch):
     monkeypatch.setenv("KLEINANZEIGEN_TOKEN_FILE", "/tmp/kleinanzeigen-mcp-test-token-absent.json")
 
 
+async def approved(call, tool, **args):
+    """Preview, then send the same call back with the preview's token, as a
+    client does after the user approves."""
+    preview = await call(tool, **args)
+    assert preview["status"] == "confirmation_required", preview
+    return await call(tool, confirm_token=preview["confirm_token"], **args)
+
+
 def _listing(**kwargs):
     base = dict(title="Grafikkarte", description="Funktionstüchtig", category=225, location_id=3331,
                 price=12.5, price_type="VB", attributes=ATTRS)
@@ -44,7 +52,7 @@ async def test_listing_tools_refuse_without_an_account(ka, call, signed_out):
     with pytest.raises(ToolFailed, match="KLEINANZEIGEN_ACCESS_TOKEN"):
         await call("get_my_listings")
     with pytest.raises(ToolFailed, match="KLEINANZEIGEN_ACCESS_TOKEN"):
-        await call("delete_listing", ad_id=7, confirm=True)
+        await call("delete_listing", ad_id=7, confirm_token="x")
     assert ka.requests == []
 
 
@@ -97,7 +105,7 @@ async def test_get_retries_and_create_does_not(ka, call, signed_in):
     ka.on(API, "/api/ads/metadata/225.json", PC)
     ka.on(API, "/api/users/42/ads.json", once)
     with pytest.raises(ToolFailed, match="nope"):
-        await call("create_listing", confirm=True, **_listing())
+        await approved(call, "create_listing", **_listing())
     assert posts["n"] == 1
 
 
@@ -110,7 +118,7 @@ async def test_create_previews_then_posts_the_schema_body(ka, call, signed_in):
 
     ka.on(API, "/api/users/42/ads.json", httpx.Response(
         201, headers={"Location": "https://api.kleinanzeigen.de/api/users/42/ads/99.json"}))
-    created = await call("create_listing", confirm=True, **_listing(title="A & B"))
+    created = await approved(call, "create_listing", **_listing(title="A & B"))
     assert created["id"] == "99"
     sent = [request for request in ka.requests if request.method == "POST"][-1]
     body = sent.content.decode()
@@ -122,11 +130,11 @@ async def test_create_previews_then_posts_the_schema_body(ka, call, signed_in):
 async def test_create_rejects_a_bad_attribute_before_posting(ka, call, signed_in):
     ka.on(API, "/api/ads/metadata/225.json", PC)
     with pytest.raises(ToolFailed, match="pc_zubehoer_software.versand"):
-        await call("create_listing", confirm=True, **_listing(attributes={"pc_zubehoer_software.art": "grafikkarten"}))
+        await call("create_listing", **_listing(attributes={"pc_zubehoer_software.art": "grafikkarten"}))
     assert [request.method for request in ka.requests] == ["GET"]
 
 
-async def test_update_pause_activate_and_delete_need_confirm(ka, call, signed_in):
+async def test_update_pause_activate_and_delete_need_a_token(ka, call, signed_in):
     ka.on(API, "/api/users/42/ads/paused/", httpx.Response(204))
     ka.on(API, "/api/users/42/ads/active/", httpx.Response(204))
     ka.on(API, "/api/users/42/ads/7", httpx.Response(204))
@@ -135,7 +143,7 @@ async def test_update_pause_activate_and_delete_need_confirm(ka, call, signed_in
     assert preview["status"] == "confirmation_required"
     assert preview["keeps_omitted_fields"] == "not verified live"
     assert ka.requests == []
-    updated = await call("update_listing", ad_id=7, title="Neu", confirm=True)
+    updated = await call("update_listing", ad_id=7, title="Neu", confirm_token=preview["confirm_token"])
     assert updated["fields"] == ["title"]
     put = ka.sent("/api/users/42/ads/7.json")[-1]
     assert put.method == "PUT" and "<ad:title>Neu</ad:title>" in put.content.decode()
@@ -144,16 +152,16 @@ async def test_update_pause_activate_and_delete_need_confirm(ka, call, signed_in
     paused = await call("pause_listing", ad_id=7)
     assert paused["status"] == "confirmation_required" and paused["title"] == "Bike"
     assert not any(request.method == "PUT" and "paused" in request.url.path for request in ka.requests)
-    await call("pause_listing", ad_id=7, confirm=True)
+    await call("pause_listing", ad_id=7, confirm_token=paused["confirm_token"])
     assert any(request.method == "PUT" and request.url.path.endswith("/ads/paused/7.json") for request in ka.requests)
 
-    await call("activate_listing", ad_id=7, confirm=True)
+    await approved(call, "activate_listing", ad_id=7)
     assert any(request.method == "PUT" and request.url.path.endswith("/ads/active/7.json") for request in ka.requests)
 
     deleted = await call("delete_listing", ad_id=7)
     assert deleted["permanent"] is True
     assert not any(request.method == "DELETE" for request in ka.requests)
-    await call("delete_listing", ad_id=7, confirm=True)
+    await call("delete_listing", ad_id=7, confirm_token=deleted["confirm_token"])
     assert any(request.method == "DELETE" and request.url.path.endswith("/ads/7") for request in ka.requests)
 
 
@@ -164,7 +172,7 @@ async def test_upload_checks_the_file_then_posts_it(ka, call, tmp_path, monkeypa
     preview = await call("upload_images", paths=[str(image)])
     assert preview["status"] == "confirmation_required" and ka.requests == []
     ka.on(API, "/api/pictures.json", picture("https://img.kleinanzeigen.de/api/v1/prod-ads/images/ab/abc"))
-    uploaded = await call("upload_images", paths=[str(image)], confirm=True)
+    uploaded = await call("upload_images", paths=[str(image)], confirm_token=preview["confirm_token"])
     assert uploaded["images"][0]["url"].endswith("/abc")
     sent = ka.sent("/api/pictures.json")[0]
     assert sent.headers["content-type"].startswith("multipart/form-data")
@@ -172,11 +180,11 @@ async def test_upload_checks_the_file_then_posts_it(ka, call, tmp_path, monkeypa
     other = tmp_path / "note.txt"
     other.write_bytes(b"hello")
     with pytest.raises(ToolFailed, match="JPEG"):
-        await call("upload_images", paths=[str(other)], confirm=True)
+        await call("upload_images", paths=[str(other)])
     outside = tmp_path.parent / "outside.jpg"
     outside.write_bytes(b"\xff\xd8\xff")
     with pytest.raises(ToolFailed, match="KA_UPLOAD_ROOTS"):
-        await call("upload_images", paths=[str(outside)], confirm=True)
+        await call("upload_images", paths=[str(outside)])
 
 
 async def test_messages_read_with_get_and_send_only_when_confirmed(ka, call, signed_in):
@@ -201,19 +209,19 @@ async def test_messages_read_with_get_and_send_only_when_confirmed(ka, call, sig
     preview = await call("send_message", text="Ja", conversation_id="c1")
     assert preview["status"] == "confirmation_required"
     assert not any(request.method == "POST" for request in ka.requests)
-    await call("send_message", text="Ja", conversation_id="c1", confirm=True)
+    await call("send_message", text="Ja", conversation_id="c1", confirm_token=preview["confirm_token"])
     reply = [request for request in ka.requests if request.method == "POST"][-1]
     assert reply.url.path.endswith("/conversations/c1")
     assert reply.headers["authorization"] == "Bearer tok"
     assert b'"message":"Ja"' in reply.content or b'"message": "Ja"' in reply.content
 
     ka.on(API, "/api/users/42/conversations", httpx.Response(201, json={"id": "c9"}))
-    opened = await call("send_message", text="Hallo", ad_id=7, contact_name="Max", confirm=True)
+    opened = await approved(call, "send_message", text="Hallo", ad_id=7, contact_name="Max")
     assert opened["conversation_id"] == "c9"
     first = [request for request in ka.requests if request.url.host == API and request.method == "POST"][-1]
     assert b"contactName" in first.content and first.headers["authorization"].startswith("Basic ")
     with pytest.raises(ToolFailed, match="conversation_id to reply"):
-        await call("send_message", text="Hallo", confirm=True)
+        await call("send_message", text="Hallo")
 
 
 async def test_a_failed_later_upload_reports_the_urls_already_stored(ka, call, tmp_path, monkeypatch):
@@ -231,5 +239,5 @@ async def test_a_failed_later_upload_reports_the_urls_already_stored(ka, call, t
 
     ka.on(API, "/api/pictures.json", answer)
     with pytest.raises(ToolFailed, match="Already stored"):
-        await call("upload_images", paths=[str(first), str(second)], confirm=True)
+        await approved(call, "upload_images", paths=[str(first), str(second)])
     assert calls["n"] == 2

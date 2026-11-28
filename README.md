@@ -114,8 +114,9 @@ authentication in front of it.
 
 Search and lookup tools are marked read-only, so clients that honour that hint
 won't ask before each of those calls. Account tools that change an ad or send
-a message are not read-only. They also do nothing unless the call passes
-`confirm=true`. In Claude Desktop you can open **Settings > Connectors >
+a message are not read-only. They also do nothing on the first call: it
+returns a preview and a `confirm_token`, and only the same call with that token
+writes. In Claude Desktop you can open **Settings > Connectors >
 kleinanzeigen** and set the tools' dropdown on the right to **Always allow**
 for the read-only tools; leave the account tools on ask.
 
@@ -269,9 +270,13 @@ without a browser can instead set `KLEINANZEIGEN_ACCESS_TOKEN`,
 `KLEINANZEIGEN_USER_EMAIL` and `KLEINANZEIGEN_USER_ID`. The same variables
 override the file.
 
-Account tools act only on that account. `confirm` defaults to false: the tool
-returns a preview and does not call the mutating endpoint. Pass `confirm=true`
-to publish, change, pause, activate, delete, upload or send.
+Account tools act only on that account. A write called without
+`confirm_token` returns a preview and a `confirm_token` and does not call the
+mutating endpoint. The AI is told to show you the preview and to call again
+with the same arguments and that token only after you approve. Only then does
+the tool publish, change, pause, activate, delete, upload or send. A token works
+once, only for that exact action and those arguments, and expires after 10
+minutes.
 `upload_images` needs no user token; it uses the app credential the search
 already uses. `KA_UPLOAD_ROOTS` (a `pathsep`-separated list) limits which
 directories it may read.

@@ -47,10 +47,13 @@ whether anything is left. total is capped at 10000 by Kleinanzeigen.
 
 Your account (set KLEINANZEIGEN_ACCESS_TOKEN and KLEINANZEIGEN_USER_EMAIL, or run \
 python -m kleinanzeigen.login). Reads: get_my_listings, get_messages. \
-Writes do nothing unless confirm is true: create_listing, update_listing, \
-pause_listing, activate_listing, upload_images, send_message. delete_listing \
-is permanent and also needs confirm. Do not bypass a login page or a CAPTCHA; \
-this server never does.
+Writes: create_listing, update_listing, pause_listing, activate_listing, \
+delete_listing (permanent), upload_images, send_message. Call a write without \
+confirm_token first; that changes nothing and returns a preview and a \
+confirm_token. Show the preview to the user. Pass the token back, with the same \
+arguments, only after the user explicitly approves this exact action; never \
+on your own. A token works once and expires after 10 minutes. Do not bypass a \
+login page or a CAPTCHA; this server never does.
 
 Fields without a value are left out of results. Every hit and ad has a url: \
 whenever you name an ad to the user, give its link.
@@ -76,7 +79,8 @@ def _prune(value):
 
 
 # Discovery tools only read. Seller writes are marked separately and, on top of
-# that hint, refuse to call the mutating endpoint unless confirm is true.
+# that hint, refuse to call the mutating endpoint without a confirm_token from
+# an earlier preview of the same call (see kleinanzeigen/confirmation.py).
 ONLINE = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
 LOCAL = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)

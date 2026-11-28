@@ -117,7 +117,8 @@ Authentifizierung davor.
 Suche und Nachschlagen sind als rein lesend markiert. Clients, die das
 beachten, fragen deshalb nicht vor jedem dieser Aufrufe nach. Konto-Tools, die
 eine Anzeige ändern oder eine Nachricht senden, sind nicht rein lesend. Sie
-tun außerdem nichts, solange der Aufruf nicht `confirm=true` setzt. In Claude
+tun außerdem beim ersten Aufruf nichts: der liefert eine Vorschau und ein
+`confirm_token`, und erst derselbe Aufruf mit diesem Token schreibt. In Claude
 Desktop kannst du unter **Settings > Connectors > kleinanzeigen** das Dropdown
 der lesenden Tools auf **Always allow** stellen und die Konto-Tools auf
 Nachfragen lassen.
@@ -282,10 +283,13 @@ Das Token liegt in `~/.kleinanzeigen-mcp/token.json` (Modus 0600). Ohne Browser
 setzen `KLEINANZEIGEN_ACCESS_TOKEN`, `KLEINANZEIGEN_USER_EMAIL` und
 `KLEINANZEIGEN_USER_ID`. Dieselben Variablen gehen der Datei vor.
 
-Die Konto-Tools gelten nur für dieses Konto. `confirm` ist standardmäßig
-false: das Tool liefert eine Vorschau und ruft den schreibenden Endpunkt nicht
-auf. `confirm=true` veröffentlicht, ändert, pausiert, aktiviert, löscht, lädt
-hoch oder sendet. `upload_images` braucht kein Benutzer-Token.
+Die Konto-Tools gelten nur für dieses Konto. Ein schreibendes Tool liefert
+ohne `confirm_token` eine Vorschau und ein `confirm_token` und ruft den
+schreibenden Endpunkt nicht auf. Die KI soll dir die Vorschau zeigen und erst
+nach deiner Zustimmung denselben Aufruf mit diesem Token wiederholen. Erst dann
+veröffentlicht, ändert, pausiert, aktiviert, löscht, lädt hoch oder sendet das
+Tool. Ein Token gilt einmal, nur für genau diese Aktion mit genau diesen
+Argumenten, und läuft nach 10 Minuten ab. `upload_images` braucht kein Benutzer-Token.
 `KA_UPLOAD_ROOTS` begrenzt die Verzeichnisse, aus denen gelesen werden darf.
 
 Die Werkzeuge sind `get_my_listings`, `create_listing`, `update_listing`,

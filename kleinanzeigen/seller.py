@@ -1,13 +1,16 @@
 """Seller tools: your own ads and your own messages.
 
-Reads and writes are separate functions. A write returns a preview and does not
-call the mutating endpoint unless ``confirm`` is true. Field rules are read
+Reads and writes are separate functions. A write called without
+``confirm_token`` returns a preview and a token and does not call the mutating
+endpoint; it runs only when the same arguments come back with that token (see
+``confirmation``). Field rules are read
 from the public posting schema ``GET /api/ads/metadata/{category}.json`` rather
 than a fixed list, because that document is what the API publishes and it
 differs by category (Verschenken has no price; PC accessories require Art and
 Versand).
 """
 
+import hashlib
 import os
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -18,7 +21,7 @@ from xml.sax.saxutils import escape, quoteattr
 import httpx
 from mcp.server.mcpserver.exceptions import ToolError
 
-from . import account, api, categories, summaries
+from . import account, api, categories, confirmation, summaries
 
 
 MAX_ROWS = 30
@@ -398,17 +401,6 @@ def build_update_xml(changes: dict) -> str:
     return _xml(parts)
 
 
-def _hold(confirm: bool, action: str, preview: dict) -> Optional[dict]:
-    if confirm is True:
-        return None
-    return {
-        "status": "confirmation_required",
-        "action": action,
-        "confirm_with": "call again with confirm=true",
-        **preview,
-    }
-
-
 def _ad_id(value) -> str:
     text = str(value).strip()
     if not text.isdigit():
@@ -528,9 +520,12 @@ async def create_listing(
     poster_type: Optional[str] = None,
     contact_name: Optional[str] = None,
     phone: Optional[str] = None,
-    confirm: bool = False,
+    confirm_token: Optional[str] = None,
 ) -> dict:
-    """Publish one ad. Nothing is posted unless ``confirm`` is true.
+    """Publish one ad. Call without ``confirm_token`` first: that posts
+    nothing and returns a preview and a token. Show the preview to the user and
+    pass the token, with the same arguments, only after they explicitly approve
+    this exact ad.
 
     Required fields are whatever that category's posting schema marks required.
     ``price_type`` is SPECIFIED_AMOUNT, PLEASE_CONTACT or FREE when the category
@@ -540,7 +535,7 @@ async def create_listing(
     Args:
         category: Category id or name.
         location_id: From ``search_locations``.
-        confirm: True publishes the ad.
+        confirm_token: From the preview, once the user approved it.
     """
     user = await account.require_account()
     category_id = categories.resolve(category)
@@ -555,7 +550,7 @@ async def create_listing(
         "title", "category_id", "location_id", "price_type", "price", "attributes", "picture_urls")}
     if fields["unverified_attributes"]:
         preview["unverified_attributes"] = fields["unverified_attributes"]
-    held = _hold(confirm, "create_listing", preview)
+    held = confirmation.hold(confirm_token, "create_listing", {"user": user.user_id, **fields}, preview)
     if held:
         return held
     response = await api.send(
@@ -581,15 +576,17 @@ async def update_listing(
     price_type: Optional[str] = None,
     attributes: Optional[dict[str, str]] = None,
     picture_urls: Optional[list[str]] = None,
-    confirm: bool = False,
+    confirm_token: Optional[str] = None,
 ) -> dict:
-    """Change one of your ads. Only the fields you pass are sent, and nothing
-    is sent unless ``confirm`` is true. Keeping the fields you leave out was
-    not verified live, so read the ad afterwards.
+    """Change one of your ads. Only the fields you pass are sent. Keeping the
+    fields you leave out was not verified live, so read the ad afterwards.
+    Call without ``confirm_token`` first: that sends nothing and returns a
+    preview and a token. Pass the token, with the same arguments, only after
+    the user explicitly approves this exact change.
 
     Args:
         ad_id: One of your ad ids.
-        confirm: True sends the update.
+        confirm_token: From the preview, once the user approved it.
     """
     user = await account.require_account()
     target = _ad_id(ad_id)
@@ -624,7 +621,8 @@ async def update_listing(
     preview = {"id": target, "changes": sorted(changes), "keeps_omitted_fields": "not verified live"}
     if unverified:
         preview["unverified_attributes"] = unverified
-    held = _hold(confirm, "update_listing", preview)
+    held = confirmation.hold(
+        confirm_token, "update_listing", {"user": user.user_id, "id": target, "changes": changes}, preview)
     if held:
         return held
     await api.send(
@@ -638,7 +636,7 @@ async def update_listing(
     return result
 
 
-async def _state_change(ad_id: int, state: str, action: str, confirm: bool) -> dict:
+async def _state_change(ad_id: int, state: str, action: str, confirm_token: Optional[str]) -> dict:
     user = await account.require_account()
     target = _ad_id(ad_id)
     current = await _owned_ad(user, target)
@@ -648,7 +646,7 @@ async def _state_change(ad_id: int, state: str, action: str, confirm: bool) -> d
         "ad_status": api.unwrap(current.get("ad-status")),
         "next_status": state,
     }
-    held = _hold(confirm, action, preview)
+    held = confirmation.hold(confirm_token, action, {"user": user.user_id, "id": target, "state": state}, preview)
     if held:
         return held
     # The live routes are PUT .../ads/paused/{id}.json and .../ads/active/{id}.json.
@@ -657,34 +655,40 @@ async def _state_change(ad_id: int, state: str, action: str, confirm: bool) -> d
     return {"status": state.lower(), "id": target}
 
 
-async def pause_listing(ad_id: int, *, confirm: bool = False) -> dict:
+async def pause_listing(ad_id: int, *, confirm_token: Optional[str] = None) -> dict:
     """Take one of your ads offline. Reversible with ``activate_listing``.
-    Nothing is sent unless ``confirm`` is true.
+    Call without ``confirm_token`` first: that sends nothing and returns a
+    preview and a token. Pass the token only after the user explicitly approves
+    pausing this ad.
 
     Args:
         ad_id: One of your ad ids.
-        confirm: True pauses the ad.
+        confirm_token: From the preview, once the user approved it.
     """
-    return await _state_change(ad_id, "PAUSED", "pause_listing", confirm)
+    return await _state_change(ad_id, "PAUSED", "pause_listing", confirm_token)
 
 
-async def activate_listing(ad_id: int, *, confirm: bool = False) -> dict:
-    """Put a paused ad back online. Nothing is sent unless ``confirm`` is true.
+async def activate_listing(ad_id: int, *, confirm_token: Optional[str] = None) -> dict:
+    """Put a paused ad back online. Call without ``confirm_token`` first: that
+    sends nothing and returns a preview and a token. Pass the token only after
+    the user explicitly approves activating this ad.
 
     Args:
         ad_id: One of your ad ids.
-        confirm: True activates the ad.
+        confirm_token: From the preview, once the user approved it.
     """
-    return await _state_change(ad_id, "ACTIVE", "activate_listing", confirm)
+    return await _state_change(ad_id, "ACTIVE", "activate_listing", confirm_token)
 
 
-async def delete_listing(ad_id: int, *, confirm: bool = False) -> dict:
-    """Permanently delete one of your ads. Nothing is sent unless ``confirm``
-    is true, and a deleted ad cannot be activated again.
+async def delete_listing(ad_id: int, *, confirm_token: Optional[str] = None) -> dict:
+    """Permanently delete one of your ads; a deleted ad cannot be activated
+    again. Call without ``confirm_token`` first: that deletes nothing and
+    returns a preview and a token. Pass the token only after the user
+    explicitly approves deleting this ad.
 
     Args:
         ad_id: One of your ad ids.
-        confirm: True deletes the ad.
+        confirm_token: From the preview, once the user approved it.
     """
     user = await account.require_account()
     target = _ad_id(ad_id)
@@ -694,7 +698,7 @@ async def delete_listing(ad_id: int, *, confirm: bool = False) -> dict:
         "title": summaries.summarize_ad_hit(current).get("title"),
         "permanent": True,
     }
-    held = _hold(confirm, "delete_listing", preview)
+    held = confirmation.hold(confirm_token, "delete_listing", {"user": user.user_id, "id": target}, preview)
     if held:
         return held
     await api.send("DELETE", f"{api.BASE_URL}/users/{user.user_id}/ads/{target}", account=user)
@@ -727,11 +731,11 @@ def _upload_file(path: str) -> tuple:
     size = resolved.stat().st_size
     if size < 1 or size > MAX_IMAGE_BYTES:
         raise ToolError(f"{resolved.name} must be between 1 byte and 8 MB.")
-    head = resolved.read_bytes()[:16]
-    kind = _image_type(head)
+    data = resolved.read_bytes()
+    kind = _image_type(data[:16])
     if kind is None:
         raise ToolError(f"{resolved.name} is not a JPEG, PNG, GIF or WebP image.")
-    return resolved, kind
+    return resolved, kind, data
 
 
 def _picture_href(payload: dict) -> str:
@@ -746,31 +750,36 @@ def _picture_href(payload: dict) -> str:
     return url
 
 
-async def upload_images(paths: list[str], *, confirm: bool = False) -> dict:
+async def upload_images(paths: list[str], *, confirm_token: Optional[str] = None) -> dict:
     """Upload JPEG, PNG, GIF or WebP files and return their hosted URLs for
-    ``create_listing``. The upload itself needs no user token. Nothing is sent
-    unless ``confirm`` is true. Set ``KA_UPLOAD_ROOTS`` to limit which
-    directories may be read.
+    ``create_listing``. The upload itself needs no user token. Set
+    ``KA_UPLOAD_ROOTS`` to limit which directories may be read. Call without
+    ``confirm_token`` first: that uploads nothing and returns a preview and a
+    token. Pass the token, with the same paths, only after the user explicitly
+    approves uploading these files.
 
     Args:
         paths: Local image files, at most 10.
-        confirm: True uploads them.
+        confirm_token: From the preview, once the user approved it.
     """
     if not paths:
         raise ToolError("Pass at least one image path.")
     if len(paths) > MAX_IMAGES:
         raise ToolError(f"At most {MAX_IMAGES} images per call (got {len(paths)}).")
     files = [_upload_file(path) for path in paths]
-    preview = {"files": [{"name": path.name, "content_type": kind} for path, kind in files]}
-    held = _hold(confirm, "upload_images", preview)
+    preview = {"files": [{"name": path.name, "content_type": kind, "bytes": len(data)}
+                         for path, kind, data in files]}
+    # The token covers the bytes, so a file changed after the preview is refused.
+    bound = [[str(path), hashlib.sha256(data).hexdigest()] for path, _, data in files]
+    held = confirmation.hold(confirm_token, "upload_images", bound, preview)
     if held:
         return held
     uploaded = []
-    for path, kind in files:
+    for path, kind, data in files:
         try:
             response = await api.send(
                 "POST", f"{api.BASE_URL}/pictures.json",
-                files={"file": (path.name, path.read_bytes(), kind)},
+                files={"file": (path.name, data, kind)},
             )
             uploaded.append({"name": path.name, "url": _picture_href(response.json())})
         except httpx.HTTPStatusError as exc:
@@ -889,18 +898,20 @@ async def send_message(
     conversation_id: Optional[str] = None,
     ad_id: Optional[int] = None,
     contact_name: Optional[str] = None,
-    confirm: bool = False,
+    confirm_token: Optional[str] = None,
 ) -> dict:
-    """Reply in a thread, or write the first message on an ad. Nothing is sent
-    unless ``confirm`` is true. Messages that contain a phone number or email
-    may be refused by Kleinanzeigen; that refusal is returned as-is.
+    """Reply in a thread, or write the first message on an ad. Messages that
+    contain a phone number or email may be refused by Kleinanzeigen; that
+    refusal is returned as-is. Call without ``confirm_token`` first: that sends
+    nothing and returns a preview and a token. Pass the token, with the same
+    arguments, only after the user explicitly approves this exact message.
 
     Args:
         text: The message.
         conversation_id: Reply in this thread.
         ad_id: Start a thread on this ad instead of replying.
         contact_name: Required with ``ad_id``. Your name on the message.
-        confirm: True sends the message.
+        confirm_token: From the preview, once the user approved it.
     """
     user = await account.require_account()
     body = _message_text(text)
@@ -909,7 +920,7 @@ async def send_message(
     if conversation_id is not None:
         target = _path_id(conversation_id, "conversation_id")
         preview = {"to": "conversation", "conversation_id": target, "text": body}
-        held = _hold(confirm, "send_message", preview)
+        held = confirmation.hold(confirm_token, "send_message", {"user": user.user_id, **preview}, preview)
         if held:
             return held
         await api.send(
@@ -921,7 +932,7 @@ async def send_message(
     target = _ad_id(ad_id)
     name = _line("contact_name", contact_name, required=True)
     preview = {"to": "ad", "ad_id": target, "contact_name": name, "text": body}
-    held = _hold(confirm, "send_message", preview)
+    held = confirmation.hold(confirm_token, "send_message", {"user": user.user_id, **preview}, preview)
     if held:
         return held
     response = await api.send(

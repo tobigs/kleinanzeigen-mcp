@@ -19,7 +19,7 @@ limitation column.
 | `get_my_listings` | partial | user token | `GET /api/users/{id}/ads.json` → 401, "Authentication is mandatory for /users resource" | Not called with a real token. The response shape is the same ads collection search uses. The request asks for the app's `_in` field list so paused ads still carry status, price and pictures |
 | `create_listing` | partial | user token | `POST /api/users/{id}/ads.json` → 401. `GET /api/ads/metadata/{category}.json` → 200 for categories 192, 225 and 173 | The XML body follows that schema and was not submitted live, so a 2xx create is not confirmed |
 | `update_listing` | partial | user token | `PUT /api/users/{id}/ads/{adId}.json` → 401 | Only the fields you pass are sent. Whether Kleinanzeigen keeps the ones you leave out was not verified. Read the ad after an update |
-| `delete_listing` | partial | user token | `DELETE /api/users/{id}/ads/{adId}` → 401 | The route exists. A real delete was not performed. `confirm=true` is required, and the tool reads the ad first so the preview shows its title |
+| `delete_listing` | partial | user token | `DELETE /api/users/{id}/ads/{adId}` → 401 | The route exists. A real delete was not performed. A `confirm_token` from the preview is required, and the tool reads the ad first so the preview shows its title |
 | `pause_listing` | partial | user token | `PUT /api/users/{id}/ads/paused/{adId}.json` → 401 | The route exists. A real pause was not performed |
 | `activate_listing` | partial | user token | `PUT /api/users/{id}/ads/active/{adId}.json` → 401 | The route exists. A real activation was not performed |
 | `upload_images` | supported | app Basic credential | `POST /api/pictures.json` with a JPEG → 201 and a `{...}picture` document whose `link[].href` is on `img.kleinanzeigen.de`. An empty body → 500, not 404 | No user token was required. The probe stored one tiny JPEG that belongs to no ad. Non-images are rejected locally |
@@ -86,11 +86,20 @@ where `upload_images` points.
 
 ## Read and write
 
-`get_my_listings` and `get_messages` are read-only. Every other account tool
-returns `status: "confirmation_required"` and does not call the mutating
-endpoint unless `confirm` is true. Delete, pause and activate read the ad
-first so the preview names it. Create and update read the posting schema first
-so an invalid attribute fails before confirm matters.
+`get_my_listings` and `get_messages` are read-only. Every other account tool,
+called without `confirm_token`, returns `status: "confirmation_required"`, the
+preview and a `confirm_token`, and does not call the mutating endpoint. The
+write runs only when the same tool is called again with the same arguments and
+that token. The token is an HMAC over the action and its normalized arguments,
+keyed by a random secret that lives only in this server process; it expires
+after 10 minutes and works once. A token for one action, ad, text or file set
+is rejected for any other, and `upload_images` binds the file contents, so a
+file changed after the preview is refused. The model is told to pass the token
+only after the user explicitly approved that exact preview. The token cannot
+prove that a person read it, so leave the account tools on "ask" in your
+client. Delete, pause and activate read the ad first so the preview names it.
+Create and update read the posting schema first so an invalid attribute fails
+before any token is issued.
 
 POST is not retried. A retry can publish a second ad, send a second message,
 or store a second picture. GET, PUT and DELETE retry timeouts and HTTP 429/5xx,
