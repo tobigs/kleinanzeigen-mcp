@@ -1,5 +1,6 @@
 """Browser login stores a token. It never submits a password."""
 
+import asyncio
 import base64
 import json
 import os
@@ -74,3 +75,53 @@ async def test_an_expired_refresh_token_is_exchanged_once(ka, token_file):
     assert signed_in.token == "new"
     assert json.loads(token_file.read_text())["refresh_token"] == "refresh-2"
     assert len(ka.sent("/oauth/token")) == 1
+
+
+async def test_concurrent_calls_with_an_expired_token_refresh_once(monkeypatch, token_file):
+    token_file.write_text(json.dumps({
+        "access_token": "old", "refresh_token": "refresh-1", "expires_at": 0,
+        "email": "a@b.de", "user_id": "42",
+    }))
+    os.chmod(token_file, 0o600)
+    spent = []
+
+    async def token_request(payload):
+        spent.append(payload["refresh_token"])
+        # hand the loop to the other call while this exchange is in flight
+        loop = asyncio.get_running_loop()
+        waiter = loop.create_future()
+        loop.call_soon(waiter.set_result, None)
+        await waiter
+        return {"access_token": "new", "refresh_token": "refresh-2", "expires_in": 3600}
+
+    monkeypatch.setattr(account, "_token_request", token_request)
+    first, second = await asyncio.gather(account.require_account(), account.require_account())
+    assert first.token == second.token == "new"
+    assert spent == ["refresh-1"]
+    assert json.loads(token_file.read_text())["refresh_token"] == "refresh-2"
+
+
+def test_the_token_file_is_written_owner_only_without_touching_a_named_folder(monkeypatch, tmp_path):
+    named = tmp_path / "mine"
+    named.mkdir()
+    named.chmod(0o755)
+    monkeypatch.setenv("KLEINANZEIGEN_TOKEN_FILE", str(named / "token.json"))
+    account.write_store({"access_token": "a"})
+    account.write_store({"access_token": "b"})
+    assert stat.S_IMODE(named.stat().st_mode) == 0o755
+    assert stat.S_IMODE((named / "token.json").stat().st_mode) == 0o600
+    assert json.loads((named / "token.json").read_text()) == {"access_token": "b"}
+    assert [item.name for item in named.iterdir()] == ["token.json"]
+
+    created = tmp_path / "new" / "deeper"
+    monkeypatch.setenv("KLEINANZEIGEN_TOKEN_FILE", str(created / "token.json"))
+    account.write_store({"access_token": "c"})
+    assert stat.S_IMODE(created.stat().st_mode) == 0o700
+    assert stat.S_IMODE((created / "token.json").stat().st_mode) == 0o600
+
+
+def test_a_failed_token_write_leaves_no_temp_file(monkeypatch, tmp_path):
+    monkeypatch.setenv("KLEINANZEIGEN_TOKEN_FILE", str(tmp_path / "token.json"))
+    with pytest.raises(TypeError):
+        account.write_store({"bad": object()})
+    assert list(tmp_path.iterdir()) == []

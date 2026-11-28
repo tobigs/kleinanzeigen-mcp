@@ -10,9 +10,11 @@ CAPTCHA. The person signs in themselves (``python -m kleinanzeigen.login``)
 and the resulting token is read from the environment or from a mode-0600 file.
 """
 
+import asyncio
 import base64
 import json
 import os
+import secrets
 import stat
 import time
 from dataclasses import dataclass
@@ -106,18 +108,26 @@ def _read_store() -> dict:
 
 
 def write_store(data: dict) -> None:
-    """Replace the token file. The refresh token is a password, so the file
-    is owner-readable only."""
+    """Replace the token file atomically. The refresh token is a password, so
+    the file is created owner-readable only, and a folder this creates is
+    owner-only too. A folder that already exists keeps its mode."""
     path = token_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    folder = path.parent
     try:
-        path.parent.chmod(0o700)
-    except OSError:
+        folder.mkdir(parents=True, mode=0o700)
+    except FileExistsError:
         pass
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data), encoding="utf-8")
-    tmp.chmod(0o600)
-    tmp.replace(path)
+    else:
+        folder.chmod(0o700)  # mkdir's mode is narrowed by the umask, not widened
+    tmp = folder / f".{path.name}.{secrets.token_hex(8)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(data))
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _jwt_claims(token: str) -> dict:
@@ -153,6 +163,17 @@ async def lookup_user_id(email: str, token: str) -> str:
     return str(user_id)
 
 
+_refresh_lock = asyncio.Lock()
+
+
+def _refresh_token(stored: dict) -> str:
+    return str(os.environ.get("KLEINANZEIGEN_REFRESH_TOKEN", "").strip() or stored.get("refresh_token") or "")
+
+
+def _expired(stored: dict) -> bool:
+    return not stored.get("access_token") or time.time() >= float(stored.get("expires_at") or 0) - 60
+
+
 async def require_account() -> Account:
     """The account for this process: environment first, then the token file."""
     env = _from_env()
@@ -164,12 +185,16 @@ async def require_account() -> Account:
         return _account(await lookup_user_id(email, token), email, token)
 
     stored = _read_store()
-    refresh = os.environ.get("KLEINANZEIGEN_REFRESH_TOKEN", "").strip() or stored.get("refresh_token")
+    if _refresh_token(stored) and _expired(stored):
+        # A refresh token rotates. Two calls that both found the access token
+        # expired must not both spend it, so the second waits and reads the file
+        # the first one wrote.
+        async with _refresh_lock:
+            stored = _read_store()
+            refresh = _refresh_token(stored)
+            if refresh and _expired(stored):
+                stored = await refresh_login(refresh, stored)
     access = stored.get("access_token") or ""
-    expires = stored.get("expires_at") or 0
-    if refresh and (not access or time.time() >= float(expires) - 60):
-        stored = await refresh_login(str(refresh), stored)
-        access = stored.get("access_token") or ""
     email = stored.get("email") or ""
     user_id = str(stored.get("user_id") or "")
     if access and email and user_id.isdigit():
