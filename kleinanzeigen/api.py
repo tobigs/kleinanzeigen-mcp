@@ -57,9 +57,12 @@ AdType = Literal["OFFERED", "WANTED"]
 PosterType = Literal["PRIVATE", "COMMERCIAL"]
 
 
-# A rejected write is only fixable when the caller sees what was rejected, so a
-# 4xx carries the server's whole answer up to this many characters.
+# A rejected account write is only fixable when the caller sees what was
+# rejected, so its 4xx carries the server's whole answer up to this many
+# characters. Reads and searches keep the short form, so an HTML or CDN error
+# page does not flood the model's context.
 MAX_ERROR_CHARS = 4000
+SHORT_ERROR_CHARS = 300
 
 
 def _json_messages(node) -> list:
@@ -82,17 +85,23 @@ def _clip(text: str) -> str:
     return f"{text[:MAX_ERROR_CHARS]}... ({len(text) - MAX_ERROR_CHARS} more characters)"
 
 
-def _server_text(body: str) -> str:
-    """The messages inside an api-base-error or a gateway errors array."""
+def _server_text(body: str, *, full: bool = False) -> str:
+    """The messages inside an api-base-error or a gateway errors array. The
+    short form reads only a top-level ``errors`` array and keeps 300
+    characters; ``full`` also finds messages nested in the JAXB envelope."""
     messages = re.findall(r"<message>(.*?)</message>", body or "", flags=re.DOTALL)
     if not messages:
         try:
             data = json.loads(body or "")
         except (json.JSONDecodeError, TypeError):
             data = None
-        messages = _json_messages(data)
+        if full:
+            messages = _json_messages(data)
+        elif isinstance(data, dict):
+            messages = [item.get("message", "") for item in data.get("errors") or []
+                        if isinstance(item, dict)]
     text = "; ".join(part.strip() for part in messages if str(part).strip())
-    return _clip(text)
+    return _clip(text) if full else text[:SHORT_ERROR_CHARS]
 
 
 def _server_body(body: str) -> str:
@@ -109,7 +118,7 @@ def _server_body(body: str) -> str:
 def _rejected(status: int, what: str, body: str) -> str:
     """A 4xx with the server's own words: the parsed messages and the full
     answer, which names fields (``shippingOptions``) the messages may not."""
-    detail, raw = _server_text(body), _server_body(body)
+    detail, raw = _server_text(body, full=True), _server_body(body)
     if not raw:
         return f"Kleinanzeigen rejected the {what} request ({status}); check the arguments you passed"
     if detail and detail != raw:
@@ -117,14 +126,18 @@ def _rejected(status: int, what: str, body: str) -> str:
     return f"Kleinanzeigen rejected the {what} request ({status}). Server response: {raw}"
 
 
-def upstream_message(status: int, what: str, body: str = "") -> str:
+def upstream_message(status: int, what: str, body: str = "", *, full: bool = False) -> str:
     """Phrase an HTTP failure in terms the caller can act on, without the
-    internal url and MDN link httpx puts in its own message."""
+    internal url and MDN link httpx puts in its own message. ``full`` (the
+    account write tools) gives a 4xx the server's whole answer."""
     detail = _server_text(body)
     if status == 404:
         return f"no {what} found -- wrong id, or the ad has been taken down"
-    if status == 400:
+    if full and 400 <= status < 500 and status not in (401, 403, 429):
         return _rejected(status, what, body)
+    if status == 400:
+        suffix = f": {detail}" if detail else "; check the arguments you passed"
+        return f"Kleinanzeigen rejected the {what} request (400){suffix}"
     if status in (401, 403):
         # a blocked IP range and a stale credential both come back as 403, but
         # only the block says so in the body -- they need opposite fixes
@@ -145,24 +158,24 @@ def upstream_message(status: int, what: str, body: str = "") -> str:
                 f"in kleinanzeigen/api.py (KA_BASIC_AUTH) may be outdated")
     if status == 429:
         return f"Kleinanzeigen rate-limited the {what} request (429) -- slow down and retry later"
-    if 400 <= status < 500:
-        return _rejected(status, what, body)
     suffix = f": {detail}" if detail else ""
     return f"Kleinanzeigen failed on the {what} request (HTTP {status}){suffix}"
 
 
-def tool_errors(what: str):
+def tool_errors(what: str, *, full: bool = False):
     """Turn upstream failures into a ``ToolError`` the model can read, rather
     than a raw httpx error; any exception that is not a ``ToolError`` would only
     reach it as "Error executing tool". ``what`` names the thing being fetched,
-    for the message."""
+    for the message. ``full`` is for account writes: a 4xx then carries the
+    server's whole answer (see ``upstream_message``)."""
     def decorator(fn):
         @functools.wraps(fn)
         async def wrapper(*args, **kwargs):
             try:
                 return await fn(*args, **kwargs)
             except httpx.HTTPStatusError as exc:
-                raise ToolError(upstream_message(exc.response.status_code, what, exc.response.text)) from exc
+                raise ToolError(upstream_message(
+                    exc.response.status_code, what, exc.response.text, full=full)) from exc
             except httpx.HTTPError as exc:
                 raise ToolError(f"could not reach Kleinanzeigen for the {what} request "
                                 f"({type(exc).__name__})") from exc

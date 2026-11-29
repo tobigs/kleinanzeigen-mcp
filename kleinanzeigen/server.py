@@ -584,14 +584,15 @@ async def list_categories(query: Optional[str] = None, limit: int = 40) -> dict:
 
 
 _tool(api.tool_errors("listings")(seller.get_my_listings))
-_tool(annotations=WRITE)(api.tool_errors("listing")(seller.create_listing))
-_tool(annotations=UPDATE)(api.tool_errors("listing")(seller.update_listing))
-_tool(annotations=STATE)(api.tool_errors("listing")(seller.pause_listing))
-_tool(annotations=STATE)(api.tool_errors("listing")(seller.activate_listing))
-_tool(annotations=DELETE)(api.tool_errors("listing")(seller.delete_listing))
-_tool(annotations=WRITE)(api.tool_errors("picture")(seller.upload_images))
+# Writes get the server's whole 4xx answer, so a refused field is visible.
+_tool(annotations=WRITE)(api.tool_errors("listing", full=True)(seller.create_listing))
+_tool(annotations=UPDATE)(api.tool_errors("listing", full=True)(seller.update_listing))
+_tool(annotations=STATE)(api.tool_errors("listing", full=True)(seller.pause_listing))
+_tool(annotations=STATE)(api.tool_errors("listing", full=True)(seller.activate_listing))
+_tool(annotations=DELETE)(api.tool_errors("listing", full=True)(seller.delete_listing))
+_tool(annotations=WRITE)(api.tool_errors("picture", full=True)(seller.upload_images))
 _tool(api.tool_errors("messages")(seller.get_messages))
-_tool(annotations=WRITE)(api.tool_errors("message")(seller.send_message))
+_tool(annotations=WRITE)(api.tool_errors("message", full=True)(seller.send_message))
 
 
 def main(argv: Optional[list[str]] = None) -> None:

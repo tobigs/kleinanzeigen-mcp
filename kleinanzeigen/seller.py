@@ -1104,7 +1104,7 @@ async def upload_images(paths: list[str], *, confirm_token: Optional[str] = None
             )
             uploaded.append({"name": path.name, "url": _picture_href(response.json())})
         except httpx.HTTPStatusError as exc:
-            message = api.upstream_message(exc.response.status_code, "picture", exc.response.text)
+            message = api.upstream_message(exc.response.status_code, "picture", exc.response.text, full=True)
             if uploaded:
                 kept = ", ".join(item["url"] for item in uploaded)
                 message = f"{message} Already stored (do not upload these again): {kept}"

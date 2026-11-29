@@ -455,6 +455,21 @@ async def test_a_rejected_create_shows_the_whole_server_answer(ka, call, signed_
     assert '"field":"shippingOptions"' in text and "x" * 600 in text
 
 
+async def test_every_write_tool_shows_the_whole_4xx_answer(ka, call, signed_in):
+    answer = httpx.Response(400, json={"errors": [{"message": "no"}], "field": "adId", "pad": "p" * 400})
+    ka.on(API, "/api/users/42/ads/7.json", detail(7, "Bike"))
+    ka.on(API, "/api/users/42/ads/paused/7.json", answer)
+    ka.on(API, "/api/users/42/conversations", answer)
+    with pytest.raises(ToolFailed, match=r'\(400\): no\. Server response: .*"field":"adId".*p{400}'):
+        await approved(call, "pause_listing", ad_id=7)
+    with pytest.raises(ToolFailed, match=r'\(400\): no\. Server response: .*"field":"adId".*p{400}'):
+        await approved(call, "send_message", text="Hallo", ad_id=7, contact_name="Max")
+    ka.on(API, "/api/users/42/ads.json", answer)
+    with pytest.raises(ToolFailed) as listed:
+        await call("get_my_listings")
+    assert "Server response" not in str(listed.value) and "p" * 301 not in str(listed.value)
+
+
 async def test_an_update_without_a_location_is_refused(ka, call, signed_in):
     broken = ad(7, "Bike")
     del broken["locations"]

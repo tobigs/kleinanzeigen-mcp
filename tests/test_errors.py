@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from conftest import ToolFailed
+from kleinanzeigen import api
 
 pytestmark = pytest.mark.anyio
 
@@ -53,20 +54,38 @@ async def test_a_refused_credential_names_the_file_that_holds_it(ka, call):
     assert "KA_BASIC_AUTH = " in (ROOT / path).read_text()
 
 
-async def test_a_4xx_carries_the_whole_server_answer(ka, call):
+async def test_a_read_tool_keeps_4xx_errors_short(ka, call):
     error = {"{http://www.ebayclassifiedsgroup.com/schema/types/v1}api-base-error": {"value": {
         "api-errors": {"api-error": [{"message": "bad field", "field": "shippingOptions", "detail": "y" * 500}]}}}}
     ka.on(API, "/api/ads/1.json", httpx.Response(400, json=error))
     with pytest.raises(ToolFailed) as failed:
         await call("get_ad_detail", ad_id=1)
     text = str(failed.value)
-    assert "rejected the ad request (400): bad field. Server response: {" in text
+    assert "rejected the ad request (400); check the arguments you passed" in text
+    assert "shippingOptions" not in text and "Server response" not in text
+
+    ka.on(API, "/api/ads/1.json", httpx.Response(400, json={"errors": [{"message": "m" * 1000}]}))
+    with pytest.raises(ToolFailed) as failed:
+        await call("get_ad_detail", ad_id=1)
+    assert "m" * 300 in str(failed.value) and "m" * 301 not in str(failed.value)
+
+    page = "<html><body>" + "<p>CDN error</p>" * 400 + "</body></html>"
+    ka.on(API, "/api/ads.json", httpx.Response(422, text=page))
+    with pytest.raises(ToolFailed) as failed:
+        await call("search_kleinanzeigen", query="x")
+    assert "CDN error" not in str(failed.value) and len(str(failed.value)) < 400
+
+
+def test_a_write_4xx_carries_the_whole_server_answer():
+    error = ('{"{http://www.ebayclassifiedsgroup.com/schema/types/v1}api-base-error": {"value": {"api-errors": '
+             '{"api-error": [{"message": "bad field", "field": "shippingOptions", "detail": "' + "y" * 500 + '"}]}}}}')
+    text = api.upstream_message(400, "listing", error, full=True)
+    assert "rejected the listing request (400): bad field. Server response: {" in text
     assert '"field":"shippingOptions"' in text and "y" * 500 in text
-
-    ka.on(API, "/api/ads/1.json", httpx.Response(422, text="<html>\n  <p>nope</p>\n</html>"))
-    with pytest.raises(ToolFailed, match=r"rejected the ad request \(422\). Server response: <html> <p>nope</p> </html>"):
-        await call("get_ad_detail", ad_id=1)
-
-    ka.on(API, "/api/ads/1.json", httpx.Response(400, text="z" * 5000))
-    with pytest.raises(ToolFailed, match=r"z{4000}\.\.\. \(1000 more characters\)"):
-        await call("get_ad_detail", ad_id=1)
+    assert api.upstream_message(422, "listing", "<html>\n  <p>nope</p>\n</html>", full=True) == (
+        "Kleinanzeigen rejected the listing request (422). Server response: <html> <p>nope</p> </html>")
+    assert api.upstream_message(400, "listing", "z" * 5000, full=True).endswith(
+        "z" * 4000 + "... (1000 more characters)")
+    # the special cases keep their own wording
+    assert "account login" in api.upstream_message(401, "listing", "mandatory for /users", full=True)
+    assert "no listing found" in api.upstream_message(404, "listing", "x", full=True)

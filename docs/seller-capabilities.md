@@ -110,10 +110,13 @@ any entry without an `id` string, such as `{"code": ...}` or a bare string)
 makes the update refuse until `shipping` is passed explicitly, so the PUT never
 sends an empty element that would clear the options.
 
-When Kleinanzeigen answers a write with a 4xx other than 401, 403, 404 or 429,
-the error carries the parsed `message` texts and the server's whole answer
-(compact JSON or collapsed text, up to 4000 characters), so a refused field
-such as `shippingOptions` is visible to the caller.
+When Kleinanzeigen answers an account write tool (create, update, pause,
+activate, delete, upload, send) with a 4xx other than 401, 403, 404 or 429, the
+error carries the parsed `message` texts and the server's whole answer (compact
+JSON or collapsed text, up to 4000 characters), so a refused field such as
+`shippingOptions` is visible to the caller. Read and search tools keep the
+short form: top-level messages only, at most 300 characters, so an HTML or CDN
+error page does not fill the model's context.
 
 ## Read and write
 
