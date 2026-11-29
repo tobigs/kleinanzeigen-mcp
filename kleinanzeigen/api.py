@@ -57,19 +57,64 @@ AdType = Literal["OFFERED", "WANTED"]
 PosterType = Literal["PRIVATE", "COMMERCIAL"]
 
 
+# A rejected write is only fixable when the caller sees what was rejected, so a
+# 4xx carries the server's whole answer up to this many characters.
+MAX_ERROR_CHARS = 4000
+
+
+def _json_messages(node) -> list:
+    """Every ``message`` string in a JSON error, however deeply the JAXB
+    envelope nests it."""
+    if isinstance(node, dict):
+        found = [node["message"]] if isinstance(node.get("message"), str) else []
+        for key, child in node.items():
+            if key != "message":
+                found += _json_messages(child)
+        return found
+    if isinstance(node, list):
+        return [message for item in node for message in _json_messages(item)]
+    return []
+
+
+def _clip(text: str) -> str:
+    if len(text) <= MAX_ERROR_CHARS:
+        return text
+    return f"{text[:MAX_ERROR_CHARS]}... ({len(text) - MAX_ERROR_CHARS} more characters)"
+
+
 def _server_text(body: str) -> str:
-    """The short message inside an api-base-error or a gateway errors array."""
+    """The messages inside an api-base-error or a gateway errors array."""
     messages = re.findall(r"<message>(.*?)</message>", body or "", flags=re.DOTALL)
     if not messages:
         try:
             data = json.loads(body or "")
         except (json.JSONDecodeError, TypeError):
             data = None
-        if isinstance(data, dict):
-            messages = [item.get("message", "") for item in data.get("errors") or []
-                        if isinstance(item, dict)]
+        messages = _json_messages(data)
     text = "; ".join(part.strip() for part in messages if str(part).strip())
-    return text[:300]
+    return _clip(text)
+
+
+def _server_body(body: str) -> str:
+    """The server's answer as one line: compact JSON, or the text with its
+    whitespace collapsed."""
+    text = (body or "").strip()
+    try:
+        text = json.dumps(json.loads(text), ensure_ascii=False, separators=(",", ":"))
+    except (json.JSONDecodeError, TypeError, ValueError):
+        text = re.sub(r"\s+", " ", text)
+    return _clip(text)
+
+
+def _rejected(status: int, what: str, body: str) -> str:
+    """A 4xx with the server's own words: the parsed messages and the full
+    answer, which names fields (``shippingOptions``) the messages may not."""
+    detail, raw = _server_text(body), _server_body(body)
+    if not raw:
+        return f"Kleinanzeigen rejected the {what} request ({status}); check the arguments you passed"
+    if detail and detail != raw:
+        return f"Kleinanzeigen rejected the {what} request ({status}): {detail}. Server response: {raw}"
+    return f"Kleinanzeigen rejected the {what} request ({status}). Server response: {raw}"
 
 
 def upstream_message(status: int, what: str, body: str = "") -> str:
@@ -79,8 +124,7 @@ def upstream_message(status: int, what: str, body: str = "") -> str:
     if status == 404:
         return f"no {what} found -- wrong id, or the ad has been taken down"
     if status == 400:
-        suffix = f": {detail}" if detail else "; check the arguments you passed"
-        return f"Kleinanzeigen rejected the {what} request (400){suffix}"
+        return _rejected(status, what, body)
     if status in (401, 403):
         # a blocked IP range and a stale credential both come back as 403, but
         # only the block says so in the body -- they need opposite fixes
@@ -101,6 +145,8 @@ def upstream_message(status: int, what: str, body: str = "") -> str:
                 f"in kleinanzeigen/api.py (KA_BASIC_AUTH) may be outdated")
     if status == 429:
         return f"Kleinanzeigen rate-limited the {what} request (429) -- slow down and retry later"
+    if 400 <= status < 500:
+        return _rejected(status, what, body)
     suffix = f": {detail}" if detail else ""
     return f"Kleinanzeigen failed on the {what} request (HTTP {status}){suffix}"
 

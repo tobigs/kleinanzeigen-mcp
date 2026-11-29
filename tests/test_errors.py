@@ -51,3 +51,22 @@ async def test_a_refused_credential_names_the_file_that_holds_it(ka, call):
         await call("get_ad_detail", ad_id=1)
     path = re.search(r"credential in (\S+) \(KA_BASIC_AUTH\)", str(failed.value)).group(1)
     assert "KA_BASIC_AUTH = " in (ROOT / path).read_text()
+
+
+async def test_a_4xx_carries_the_whole_server_answer(ka, call):
+    error = {"{http://www.ebayclassifiedsgroup.com/schema/types/v1}api-base-error": {"value": {
+        "api-errors": {"api-error": [{"message": "bad field", "field": "shippingOptions", "detail": "y" * 500}]}}}}
+    ka.on(API, "/api/ads/1.json", httpx.Response(400, json=error))
+    with pytest.raises(ToolFailed) as failed:
+        await call("get_ad_detail", ad_id=1)
+    text = str(failed.value)
+    assert "rejected the ad request (400): bad field. Server response: {" in text
+    assert '"field":"shippingOptions"' in text and "y" * 500 in text
+
+    ka.on(API, "/api/ads/1.json", httpx.Response(422, text="<html>\n  <p>nope</p>\n</html>"))
+    with pytest.raises(ToolFailed, match=r"rejected the ad request \(422\). Server response: <html> <p>nope</p> </html>"):
+        await call("get_ad_detail", ad_id=1)
+
+    ka.on(API, "/api/ads/1.json", httpx.Response(400, text="z" * 5000))
+    with pytest.raises(ToolFailed, match=r"z{4000}\.\.\. \(1000 more characters\)"):
+        await call("get_ad_detail", ad_id=1)
