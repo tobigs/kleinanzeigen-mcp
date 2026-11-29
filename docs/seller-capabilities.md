@@ -18,7 +18,7 @@ limitation column.
 |---|---|---|---|---|
 | `get_my_listings` | partial | user token | `GET /api/users/{id}/ads.json` → 401, "Authentication is mandatory for /users resource" | Not called with a real token. The response shape is the same ads collection search uses. The request asks for the app's `_in` field list so paused ads still carry status, price and pictures |
 | `create_listing` | partial | user token | `POST /api/users/{id}/ads.json` → 401. `GET /api/ads/metadata/{category}.json` → 200 for categories 192, 225 and 173 | The XML body follows that schema and was not submitted live, so a 2xx create is not confirmed. Shipping options are sent as described under [Shipping options](#shipping-options); a create whose Versand attribute is `ja` without one is refused before any token |
-| `update_listing` | partial | user token | `PUT /api/users/{id}/ads/{adId}.json` → 401 | Read-modify-write: the tool GETs `/api/users/{id}/ads/{adId}.json`, applies your changes and PUTs the whole ad (title, description, contact name, email, phone, poster and ad type, category, location, price, every picture link and every attribute), so a full-replace PUT keeps what you did not change. The preview shows old and new values. The ad's shipping options and its buy-now flag are sent back as read (see [Shipping options](#shipping-options)); `shipping` replaces the options. An ad read back with Versand `ja` but no readable shipping option is refused until `shipping` is passed. An ad read back without a location id is refused. Not submitted live, so whether title and description round-trip without re-escaping was not verified |
+| `update_listing` | partial | user token | `PUT /api/users/{id}/ads/{adId}.json` → 401 | Read-modify-write: the tool GETs `/api/users/{id}/ads/{adId}.json`, applies your changes and PUTs the whole ad (title, description, contact name, email, phone, poster and ad type, category, location, price, every picture link and every attribute), so a full-replace PUT keeps what you did not change. The preview shows old and new values. The ad's shipping options and its buy-now flag are sent back as read (see [Shipping options](#shipping-options)); `shipping` replaces the options. An ad whose shipping options cannot be read back, or that has Versand `ja` but no shipping option, is refused until `shipping` is passed. An ad read back without a location id is refused. Not submitted live, so whether title and description round-trip without re-escaping was not verified |
 | `delete_listing` | partial | user token | `DELETE /api/users/{id}/ads/{adId}` → 401 | The route exists. A real delete was not performed. A `confirm_token` from the preview is required, and the tool reads the ad first so the preview shows its title |
 | `pause_listing` | partial | user token | `PUT /api/users/{id}/ads/paused/{adId}.json` → 401 | The route exists. A real pause was not performed |
 | `activate_listing` | partial | user token | `PUT /api/users/{id}/ads/active/{adId}.json` → 401 | The route exists. A real activation was not performed |
@@ -103,8 +103,12 @@ server; no login was available when it was written.
 
 A category without a Versand attribute takes `shipping` as given and adds no
 attribute. An ad whose read-back JSON has no `shipping-options` node at all is
-sent back without the element, so the update does not clear options it could
-not read.
+sent back without the element. A node with no entries (`{}` or an empty
+`shipping-option` list) is read as pickup only and sent back empty. A node
+`update_listing` cannot read (not an object, unknown keys and no entries, or
+any entry without an `id` string, such as `{"code": ...}` or a bare string)
+makes the update refuse until `shipping` is passed explicitly, so the PUT never
+sends an empty element that would clear the options.
 
 When Kleinanzeigen answers a write with a 4xx other than 401, 403, 404 or 429,
 the error carries the parsed `message` texts and the server's whole answer

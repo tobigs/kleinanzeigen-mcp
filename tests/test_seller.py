@@ -391,6 +391,42 @@ async def test_an_update_of_a_shipping_ad_without_readable_options_asks_for_them
     assert all(request.method == "GET" for request in ka.requests)
 
 
+@pytest.mark.parametrize("node", [
+    {"shipping-option": [{"code": "DHL_001"}]},
+    {"shipping-option": ["DHL_001", "HERMES_002"]},
+    {"shipping-option": [{"id": "DHL_001"}, {"code": "HERMES_002"}]},
+    {"shipping-option": "DHL_001"},
+    {"options": [{"id": "DHL_001"}]},
+    ["DHL_001"],
+])
+async def test_an_update_refuses_shipping_options_it_cannot_read(ka, call, signed_in, node):
+    unreadable = ad(7, "Bike", category="225")
+    unreadable["shipping-options"] = node
+    ka.on(API, "/api/ads/metadata/225.json", posting_metadata(attributes=[
+        ("pc_zubehoer_software.versand", "optional", [("ja", "Ja"), ("nein", "Nein")])]))
+    ka.on(API, "/api/users/42/ads/7.json", lambda request: (
+        wrapped("ad", unreadable) if request.method == "GET" else httpx.Response(204)))
+    with pytest.raises(ToolFailed, match="could not be read back.*Pass shipping explicitly"):
+        await call("update_listing", ad_id=7, title="Neu")
+    assert all(request.method == "GET" for request in ka.requests)
+
+    # an explicit shipping replaces what could not be read
+    await approved(call, "update_listing", ad_id=7, title="Neu", shipping=["HERMES_001"])
+    body = _put_body(ka)
+    assert ('<shipping:shipping-options><shipping:shipping-option id="HERMES_001"/>'
+            "</shipping:shipping-options>") in body
+
+
+async def test_an_update_of_an_ad_with_an_empty_shipping_node_keeps_it_pickup(ka, call, signed_in):
+    pickup = ad(7, "Bike", shipping=())
+    ka.on(API, "/api/users/42/ads/7.json", lambda request: (
+        wrapped("ad", pickup) if request.method == "GET" else httpx.Response(204)))
+    preview = await call("update_listing", ad_id=7, title="Neu")
+    assert preview["shipping"] == "PICKUP (Nur Abholung)"
+    await approved(call, "update_listing", ad_id=7, title="Neu")
+    assert "<shipping:shipping-options></shipping:shipping-options>" in _put_body(ka)
+
+
 async def test_create_previews_and_posts_the_shipping_options(ka, call, signed_in):
     ka.on(API, "/api/ads/metadata/225.json", PC)
     args = _listing(shipping=["dhl_001", "Hermes_S"], attributes={"pc_zubehoer_software.art": "grafikkarten"})

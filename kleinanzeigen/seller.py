@@ -511,6 +511,9 @@ def build_ad_xml(fields: dict) -> str:
     )
     if fields.get("attributes"):
         parts.append(f"<attr:attributes>{attrs}</attr:attributes>")
+    if fields.get("shipping_unreadable"):
+        # never guess: an empty element here would clear the ad's options
+        raise ToolError("The ad's shipping options could not be read. Pass shipping explicitly.")
     if fields.get("shipping_options") is not None:
         options = "".join(f"<shipping:shipping-option id={quoteattr(code)}/>"
                           for code in fields["shipping_options"])
@@ -535,19 +538,32 @@ def _location_of(ad: dict) -> Optional[str]:
     return str(location_id) if str(location_id or "").isdigit() else None
 
 
-def _shipping_of(ad: dict) -> Optional[list]:
-    """The ad's carrier codes; ``None`` when the ad has no shipping-options
-    node at all, so an update does not clear what it could not read."""
-    node = ad.get("shipping-options")
+def _shipping_of(ad: dict) -> tuple:
+    """(carrier codes, readable) for the ad's shipping-options node.
+
+    No node gives ``(None, True)``: nothing is sent back. A node with no
+    entries (``{}`` or ``{"shipping-option": []}``) is pickup only, ``([],
+    True)``. A node of another shape, or any entry without an ``id`` string,
+    gives ``(None, False)``: the options are there but cannot be read, so an
+    update must not send an empty element that would clear them."""
+    if "shipping-options" not in ad or ad["shipping-options"] is None:
+        return None, True
+    node = ad["shipping-options"]
     if not isinstance(node, dict):
-        return None
+        return None, False
+    raw = node.get("shipping-option")
+    entries = raw if isinstance(raw, list) else ([] if raw is None else [raw])
+    if not entries and set(node) - {"shipping-option"}:
+        return None, False
     codes = []
-    for option in _as_list(node.get("shipping-option")):
-        code = option.get("id")
+    for option in entries:
+        code = option.get("id") if isinstance(option, dict) else None
         code = api.unwrap(code) if isinstance(code, dict) else code
-        if code and str(code) not in codes:
-            codes.append(str(code))
-    return codes
+        if not isinstance(code, str) or not code.strip():
+            return None, False
+        if code.strip() not in codes:
+            codes.append(code.strip())
+    return codes, True
 
 
 def _buy_now_of(ad: dict) -> Optional[bool]:
@@ -571,6 +587,7 @@ def ad_fields(ad: dict, email: Optional[str]) -> dict:
                  for link in _as_list(picture.get("link")) if link.get("href")]
         if links:
             pictures.append(links)
+    shipping_options, shipping_readable = _shipping_of(ad)
     attributes = {}
     for attr in _as_list((ad.get("attributes") or {}).get("attribute")):
         values = [str(item["value"]) for item in _as_list(attr.get("value")) if item.get("value") is not None]
@@ -590,7 +607,8 @@ def ad_fields(ad: dict, email: Optional[str]) -> dict:
         "price": None if amount is None or amount == "" else _amount(amount),
         "pictures": pictures,
         "attributes": attributes,
-        "shipping_options": _shipping_of(ad),
+        "shipping_options": shipping_options,
+        "shipping_unreadable": not shipping_readable,
         "buy_now": _buy_now_of(ad),
     }
 
@@ -611,6 +629,7 @@ def merge_update(current: dict, changes: dict) -> dict:
         merged["attributes"] = {**current["attributes"], **changes["attributes"]}
     if "shipping_options" in changes:
         merged["shipping_options"] = changes["shipping_options"]
+        merged["shipping_unreadable"] = False
     return merged
 
 
@@ -885,6 +904,12 @@ async def update_listing(
         raise ToolError(
             "The ad as read back has no title or no location id, so a complete update body cannot "
             "be built. Change this ad on kleinanzeigen.de instead.")
+    if current["shipping_unreadable"] and codes is None:
+        seen = repr(ad.get("shipping-options"))
+        raise ToolError(
+            "The ad's shipping options could not be read back (shipping-options: "
+            f"{seen[:200]}{'...' if len(seen) > 200 else ''}), so sending the ad back could clear "
+            "them. Pass shipping explicitly: " + _shipping_hint() + ".")
     unverified = []
     if price is not None or attributes is not None or codes is not None:
         schema = await _schema(int(current["category_id"]))

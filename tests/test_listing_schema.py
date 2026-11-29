@@ -180,3 +180,29 @@ def test_an_update_body_keeps_shipping_and_buy_now_and_skips_what_it_could_not_r
     assert '<shipping:shipping-option id="DHL_001"/>' in xml and '<payment:buy-now selected="false"/>' in xml
     unread = seller.build_ad_xml({**base, "shipping_options": None, "buy_now": None})
     assert "shipping-options" not in unread and "buy-now" not in unread
+
+
+@pytest.mark.parametrize("node, expected", [
+    (None, (None, True)),
+    ({}, ([], True)),
+    ({"shipping-option": []}, ([], True)),
+    ({"shipping-option": {"id": "DHL_001"}}, (["DHL_001"], True)),
+    ({"shipping-option": [{"id": {"value": "DHL_001"}}, {"id": "DHL_001"}]}, (["DHL_001"], True)),
+    ({"shipping-option": [{"code": "DHL_001"}]}, (None, False)),
+    ({"shipping-option": ["DHL_001"]}, (None, False)),
+    ({"shipping-option": [{"id": "DHL_001"}, {"id": ""}]}, (None, False)),
+    ({"other": 1}, (None, False)),
+    ("DHL_001", (None, False)),
+])
+def test_shipping_is_read_back_only_when_every_entry_has_an_id(node, expected):
+    ad = {} if node is None else {"shipping-options": node}
+    assert seller._shipping_of(ad) == expected
+
+
+def test_an_unreadable_shipping_node_is_never_sent_as_an_empty_element():
+    base = {"title": "Alt", "category_id": "225", "location_id": "3331", "attributes": {}, "pictures": []}
+    with pytest.raises(ToolError, match="could not be read"):
+        seller.build_ad_xml({**base, "shipping_options": None, "shipping_unreadable": True})
+    merged = seller.merge_update({**base, "shipping_options": None, "shipping_unreadable": True},
+                                 {"shipping_options": ["DHL_001"]})
+    assert '<shipping:shipping-option id="DHL_001"/>' in seller.build_ad_xml(merged)
