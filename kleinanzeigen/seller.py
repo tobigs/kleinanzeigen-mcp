@@ -13,6 +13,7 @@ Versand).
 import hashlib
 import os
 import re
+import time
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Optional, Union
@@ -44,8 +45,9 @@ _PICTURE_RULES = (
     ("canonicalUrl", "$_{imageId}"),
 )
 _PICTURE_RULE_QUERY = re.compile(r"^rule=\$_(\d+|\{imageId\})\.([A-Za-z0-9]+)$")
-_UPLOADED_PICTURES: dict[str, list[tuple[str, str]]] = {}
-_MAX_CACHED_PICTURES = 200
+_UPLOADED_PICTURES: dict[str, tuple[float, list[tuple[str, str]]]] = {}
+_MAX_CACHED_PICTURE_KEYS = 200
+_UPLOAD_CACHE_TTL = 1800.0
 
 # Projection the app asks for on ad lists. Search works without it; the account
 # list was not called live, so this asks for the same fields the summaries read.
@@ -250,11 +252,21 @@ def _choice(name: str, value, allowed: list, default: Optional[str]) -> Optional
 
 
 def _is_picture_url(url: str) -> bool:
+    text = str(url)
+    if not text or any(ord(ch) < 32 or ch.isspace() for ch in text):
+        return False
     try:
-        parts = urlsplit(str(url))
+        parts = urlsplit(text)
     except ValueError:
         return False
-    return parts.scheme == "https" and parts.hostname == PICTURE_HOST
+    return (
+        parts.scheme == "https"
+        and parts.hostname == PICTURE_HOST
+        and parts.username is None
+        and parts.password is None
+        and parts.port is None
+        and bool(parts.path)
+    )
 
 
 def _picture_urls(urls) -> list:
@@ -275,38 +287,55 @@ def _picture_urls(urls) -> list:
 
 def _picture_base(url: str) -> str:
     parts = urlsplit(url)
-    return f"{parts.scheme}://{parts.netloc}{parts.path}"
+    return f"https://{PICTURE_HOST}{parts.path}"
 
 
 def _remember_picture_links(links: list[tuple[str, str]]) -> None:
     """Keep the exact (rel, href) set returned by /api/pictures.json in memory
-    so create_listing and update_listing can echo it back verbatim."""
+    for ``_UPLOAD_CACHE_TTL`` seconds so create_listing and update_listing can
+    echo it back verbatim."""
     stored = list(links)
+    expires_at = time.monotonic() + _UPLOAD_CACHE_TTL
     for _, href in stored:
         for key in (href, _picture_base(href)):
             _UPLOADED_PICTURES.pop(key, None)
-            _UPLOADED_PICTURES[key] = stored
-    while len(_UPLOADED_PICTURES) > _MAX_CACHED_PICTURES:
+            _UPLOADED_PICTURES[key] = (expires_at, stored)
+    while len(_UPLOADED_PICTURES) > _MAX_CACHED_PICTURE_KEYS:
         _UPLOADED_PICTURES.pop(next(iter(_UPLOADED_PICTURES)))
+
+
+def _cached_picture_links(key: str) -> Optional[list[tuple[str, str]]]:
+    entry = _UPLOADED_PICTURES.get(key)
+    if entry is None:
+        return None
+    expires_at, links = entry
+    if time.monotonic() >= expires_at:
+        _UPLOADED_PICTURES.pop(key, None)
+        return None
+    return list(links)
 
 
 def _resolve_picture_links(url: str) -> list[tuple[str, str]]:
     """The ``(rel, href)`` links to put inside one ``<pic:picture>``.
 
     Uses the exact links ``/api/pictures.json`` returned when this process
-    uploaded the photo. For an uncached ``img.kleinanzeigen.de`` CDN URL
-    (after a restart, or from another ad), expands it to the six relations live
+    recently uploaded the photo. An explicit CDN ``?rule=...`` URL is expanded
+    directly rather than replaced by cached signed upload JWTs. For any
+    uncached ``img.kleinanzeigen.de`` URL, expands it to the six relations live
     ads carry instead of sending ``rel="XXL"`` alone.
     """
-    cached = _UPLOADED_PICTURES.get(url) or _UPLOADED_PICTURES.get(_picture_base(url))
+    cached = _cached_picture_links(url)
     if cached:
-        return list(cached)
+        return cached
     parts = urlsplit(url)
-    base = f"{parts.scheme}://{parts.netloc}{parts.path}"
+    base = _picture_base(url)
     match = _PICTURE_RULE_QUERY.fullmatch(parts.query)
     if match:
         ext = match.group(2)
         return [(rel, f"{base}?rule={rule}.{ext}") for rel, rule in _PICTURE_RULES]
+    cached_base = _cached_picture_links(base)
+    if cached_base:
+        return cached_base
     if "/prod-ads/images/" in parts.path:
         return [(rel, f"{base}?rule={rule}.JPG") for rel, rule in _PICTURE_RULES]
     return [(rel, url) for rel, _ in _PICTURE_RULES]
@@ -796,7 +825,7 @@ def _owned(ad: dict) -> dict:
 
 async def _owned_ad(user, ad_id: str) -> dict:
     payload = await api.get(f"users/{user.user_id}/ads/{ad_id}.json", account=user)
-    return api.collection(payload, "ad")
+    return api.collection(payload, "ad") if isinstance(payload, dict) else {}
 
 
 def _category_of(ad: dict) -> int:
@@ -828,9 +857,11 @@ def _created_id(response: httpx.Response) -> Optional[str]:
     return str(ad_id) if str(ad_id or "").isdigit() else None
 
 
-def _picture_count(ad: dict) -> Optional[int]:
-    if not ad or "pictures" not in ad:
+def _picture_count(ad: dict, *, missing_is_zero: bool = False) -> Optional[int]:
+    if not isinstance(ad, dict) or not ad:
         return None
+    if "pictures" not in ad:
+        return 0 if missing_is_zero else None
     pictures = ad.get("pictures")
     if pictures is None:
         return 0
@@ -846,16 +877,17 @@ async def _verify_pictures(user, ad_id: Optional[str], response: httpx.Response,
     count = _picture_count(_response_ad(response))
     if ad_id and (count is None or count != expected):
         try:
-            read_back = _picture_count(await _owned_ad(user, ad_id))
-            count = 0 if read_back is None else read_back
-        except httpx.HTTPError:
+            read_back = _picture_count(await _owned_ad(user, ad_id), missing_is_zero=True)
+            if read_back is not None:
+                count = read_back
+        except (httpx.HTTPError, ValueError, UnicodeError):
             pass
     if count is None:
         return None, (
             "Kleinanzeigen accepted the request, but picture attachment could not be "
             "verified on read-back."
         )
-    if expected > 0 and count < expected:
+    if expected > 0 and count != expected:
         return count, (
             f"Kleinanzeigen accepted the request, but read-back shows {count} of "
             f"{expected} picture(s) attached."
@@ -1211,9 +1243,8 @@ def _picture_links(payload: dict) -> list[tuple[str, str]]:
 
 async def upload_images(paths: list[str], *, confirm_token: Optional[str] = None) -> dict:
     """Upload JPEG, PNG, GIF or WebP files and return their hosted URLs and
-    link variants for ``create_listing`` / ``update_listing``. Uses your
-    account header when signed in; works without one too. ``KA_UPLOAD_ROOTS``
-    limits which directories may be read.
+    link variants for ``create_listing`` or ``update_listing``. Needs no user
+    token. ``KA_UPLOAD_ROOTS`` limits readable directories.
     Call without ``confirm_token`` first for a preview and a token; pass the
     token back with the same arguments only after the user explicitly approves.
 

@@ -19,6 +19,9 @@ from kleinanzeigen import api, seller  # noqa: E402
 @pytest.fixture(autouse=True)
 def _isolate_seller_state(monkeypatch, tmp_path):
     seller._UPLOADED_PICTURES.clear()
+    for name in ("KLEINANZEIGEN_ACCESS_TOKEN", "KLEINANZEIGEN_USER_EMAIL",
+                 "KLEINANZEIGEN_USER_ID", "KLEINANZEIGEN_REFRESH_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("KLEINANZEIGEN_TOKEN_FILE", str(tmp_path / "absent-token.json"))
     yield
     seller._UPLOADED_PICTURES.clear()

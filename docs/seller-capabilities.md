@@ -1,16 +1,15 @@
 # Seller capabilities
 
-Probed on 2026-11-27 from this repository's httpx client (`kleinanzeigen/api.py`),
-using the app Basic credential the search tools already send. No password was
-submitted, no CAPTCHA was solved, and no browser fingerprint was imitated.
-Account routes were called without a user token, or with the obviously invalid
-token `invalid`, so the server would reject them before acting. One 1×1 JPEG
-was posted to the picture endpoint during that probe; it was not attached to
-an ad. No listing was created, changed, paused, deleted, or messaged.
+Initially probed on 2026-11-27 from this repository's httpx client (`kleinanzeigen/api.py`),
+using the app Basic credential the search tools already send (no password, no CAPTCHA,
+no browser fingerprint). On 2026-11-29, `get_my_listings`, `upload_images`,
+`create_listing` (with photos and shipping options), `update_listing` (photo-only
+updates preserving shipping options), and `delete_listing` were verified live against
+a signed-in account using a temporary duplicate listing that was deleted afterward.
 
-Status codes below are from that probe. "Partial" means the route exists, and
-the part we could not watch succeed with a real account is named in the
-limitation column.
+Status codes below reflect both the initial probe and the 2026-11-29 live run.
+"Partial" means the route exists, and the part we have not watched succeed with a
+real account is named in the limitation column.
 
 ## Capability matrix
 
@@ -99,9 +98,10 @@ while silently storing `image_count: 0`. Verified live on 2026-11-29:
 ## Shipping options
 
 A user-approved create was rejected because Kleinanzeigen wanted at least one
-shipping option, and the tool had no field for it. This is how shipping is now
-sent, and how sure each part is. Nothing here was submitted live by this
-server; no login was available when it was written.
+shipping option, and the tool had no field for it. On 2026-11-29, creating and
+updating a listing with `HERMES_001`, `HERMES_002`, and `DHL_001` round-tripped
+live (`201`/`200` with all three options preserved on read-back); other carrier
+codes and pickup-only remain as documented below.
 
 | Part | What the server does | Source | Confidence |
 |---|---|---|---|

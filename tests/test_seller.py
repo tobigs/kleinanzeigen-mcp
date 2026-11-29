@@ -289,6 +289,64 @@ async def test_photo_only_update_warns_when_read_back_still_has_zero_images(ka, 
     assert "0 of 1 picture(s) attached" in updated["warning"]
 
 
+async def test_photo_update_handles_clear_extra_pictures_and_malformed_read_back(ka, call, signed_in):
+    # 1. Clearing pictures succeeds cleanly when read-back shows 0
+    state = {"count": 2}
+
+    def clear_ok(request):
+        if request.method == "GET":
+            raw = _full_ad()
+            val = raw["{http://www.ebayclassifiedsgroup.com/schema/ad/v1}ad"]["value"]
+            val["pictures"] = {"picture": val["pictures"]["picture"][:state["count"]]}
+            return raw
+        state["count"] = 0
+        return httpx.Response(204)
+
+    ka.on(API, "/api/users/42/ads/7.json", clear_ok)
+    cleared = await approved(call, "update_listing", ad_id=7, picture_urls=[])
+    assert cleared["image_count"] == 0 and "warning" not in cleared
+
+    # 2. Clearing pictures warns when read-back still shows images
+    ka.on(API, "/api/users/42/ads/7.json", lambda req: _full_ad() if req.method == "GET" else httpx.Response(204))
+    still_there = await approved(call, "update_listing", ad_id=7, picture_urls=[])
+    assert still_there["image_count"] == 2 and "still shows 2 picture(s)" in still_there["warning"]
+
+    # 3. Replacing 2 photos with 1 warns if read-back still has 2 (count > expected)
+    url = "https://img.kleinanzeigen.de/api/v1/prod-ads/images/07/one?rule=$_57.JPG"
+    mismatch = await approved(call, "update_listing", ad_id=7, picture_urls=[url])
+    assert mismatch["image_count"] == 2 and "2 of 1 picture(s)" in mismatch["warning"]
+
+    # 4. Malformed non-JSON read-back after 201 create preserves ad_id with an unverifiable warning
+    ka.on(API, "/api/ads/metadata/225.json", PC)
+    ka.on(API, "/api/users/42/ads.json", httpx.Response(
+        201, headers={"Location": "https://api.kleinanzeigen.de/api/users/42/ads/99.json"}))
+    ka.on(API, "/api/users/42/ads/99.json", httpx.Response(200, text="not-json"))
+    created = await approved(call, "create_listing", **_listing(picture_urls=[url]))
+    assert created["id"] == "99"
+    assert "image_count" not in created
+    assert "could not be verified on read-back" in created["warning"]
+
+
+async def test_upload_falls_back_to_anonymous_when_token_refresh_fails(ka, call, tmp_path, monkeypatch):
+    import json
+    token_file = tmp_path / "token.json"
+    token_file.write_text(json.dumps({
+        "access_token": "expired", "refresh_token": "rtok", "expires_at": 0,
+        "email": "a@b.de", "user_id": "42",
+    }))
+    monkeypatch.setenv("KLEINANZEIGEN_TOKEN_FILE", str(token_file))
+    monkeypatch.setenv("KA_UPLOAD_ROOTS", str(tmp_path))
+    ka.on("login.kleinanzeigen.de", "/oauth/token", lambda req: (_ for _ in ()).throw(
+        httpx.ConnectError("offline", request=req)))
+    base = "https://img.kleinanzeigen.de/api/v1/prod-ads/images/ab/anon"
+    ka.on(API, "/api/pictures.json", picture(base))
+    image = tmp_path / "dot.jpg"
+    image.write_bytes(b"\xff\xd8\xff" + b"jpeg")
+    uploaded = await approved(call, "upload_images", paths=[str(image)])
+    assert uploaded["status"] == "uploaded"
+    assert "x-ecg-authorization-user" not in ka.sent("/api/pictures.json")[0].headers
+
+
 async def test_messages_read_with_get_and_send_only_when_confirmed(ka, call, signed_in):
     ka.on(GATEWAY, "/messagebox/api/users/42/conversations", {
         "conversations": [{
