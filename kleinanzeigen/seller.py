@@ -58,7 +58,37 @@ _NAMESPACES = {
     "loc": "location/v1",
     "attr": "attribute/v1",
     "pic": "picture/v1",
+    "shipping": "shipping/v1",
+    "payment": "payment/v1",
 }
+
+# Carrier codes an ad carries as ``shipping-options.shipping-option[].id``
+# (read back from live ads, e.g. DHL_001) and sends as
+# ``<shipping:shipping-option id="..."/>``. The list and the sizes come from
+# kleinanzeigen-bot's carrier table; they are not published by the posting
+# schema, so a code of the same shape that is not listed here is sent and
+# reported as unverified instead of being rejected.
+SHIPPING_OPTIONS = {
+    "DHL_001": "DHL bis 2 kg, klein",
+    "DHL_002": "DHL bis 5 kg, mittel",
+    "DHL_003": "DHL bis 10 kg, groß",
+    "DHL_005": "DHL bis 20 kg, groß",
+    "DHL_004": "DHL bis 31,5 kg, groß",
+    "HERMES_001": "Hermes Päckchen, klein",
+    "HERMES_002": "Hermes S, klein",
+    "HERMES_003": "Hermes M, mittel",
+    "HERMES_004": "Hermes L, groß",
+}
+PICKUP = "PICKUP"
+_PICKUP_ALIASES = {"PICKUP", "PICKUP_ONLY", "ABHOLUNG", "NUR_ABHOLUNG"}
+# kleinanzeigen-bot's names for the same codes
+_SHIPPING_ALIASES = {
+    "DHL_2": "DHL_001", "DHL_5": "DHL_002", "DHL_10": "DHL_003", "DHL_20": "DHL_005",
+    "DHL_31,5": "DHL_004", "DHL_31.5": "DHL_004", "HERMES_PÄCKCHEN": "HERMES_001",
+    "HERMES_PAECKCHEN": "HERMES_001", "HERMES_S": "HERMES_002", "HERMES_M": "HERMES_003",
+    "HERMES_L": "HERMES_004",
+}
+_CARRIER_CODE = re.compile(r"[A-Z]+_\d{3}")
 
 
 def _as_list(node):
@@ -223,6 +253,90 @@ def _picture_urls(urls) -> list:
     return checked
 
 
+def _shipping_hint() -> str:
+    return '["PICKUP"] for pickup only, or carrier codes: ' + ", ".join(
+        f"{code} ({label})" for code, label in SHIPPING_OPTIONS.items())
+
+
+def _shipping(value) -> tuple:
+    """(carrier codes, codes not in ``SHIPPING_OPTIONS``) for the ``shipping``
+    argument. ``None`` means not given; an empty list means pickup only."""
+    if value is None:
+        return None, []
+    items = [value] if isinstance(value, str) else list(value)
+    items = [str(item).strip().upper().replace(" ", "_") for item in items]
+    if not items or not all(items):
+        raise ToolError("shipping cannot be empty. Pass " + _shipping_hint() + ".")
+    if any(item in _PICKUP_ALIASES for item in items):
+        if len(items) > 1:
+            raise ToolError("PICKUP means pickup only and cannot be combined with carrier codes.")
+        return [], []
+    codes, unverified = [], []
+    for item in items:
+        code = _SHIPPING_ALIASES.get(item, item)
+        if code not in SHIPPING_OPTIONS:
+            if not _CARRIER_CODE.fullmatch(code):
+                raise ToolError(f"Unknown shipping option {item!r}. Pass " + _shipping_hint() + ".")
+            unverified.append(code)
+        if code not in codes:
+            codes.append(code)
+    return codes, unverified
+
+
+def _shipping_view(codes):
+    """What the preview shows for the shipping options that will be sent."""
+    if codes is None:
+        return None
+    if not codes:
+        return "PICKUP (Nur Abholung)"
+    return [f"{code} ({SHIPPING_OPTIONS[code]})" if code in SHIPPING_OPTIONS else code for code in codes]
+
+
+def _versand_attr(schema: dict) -> Optional[dict]:
+    """The category's Versand attribute (``<category>.versand``: ja = shipping
+    possible, nein = pickup only), if its posting schema has one."""
+    for attr in schema["attributes"]:
+        if attr["name"].rsplit(".", 1)[-1] == "versand" and attr["write"] in {"required", "optional"}:
+            return attr
+    return None
+
+
+def _with_versand(schema: dict, attributes: dict, codes: list) -> dict:
+    """``attributes`` with the Versand attribute set to match ``codes``: ja
+    with carrier codes, nein for pickup only."""
+    attr = _versand_attr(schema)
+    if attr is None:
+        return attributes
+    name = attr["name"]
+    want = "ja" if codes else "nein"
+    given = attributes.get(name)
+    if given is not None and str(given).strip() != want:
+        raise ToolError(
+            f"{name}={given!r} contradicts shipping, which sets it to {want!r}. Leave {name} out.")
+    if attr["values"] and want not in attr["values"]:
+        raise ToolError(
+            f"This category's {name} has no value {want!r} (values: {_values_hint(attr['values'])}), "
+            "so shipping cannot be " + ("carrier codes." if codes else "PICKUP."))
+    return {**attributes, name: want}
+
+
+def _check_shipping(attributes: dict, codes, *, pickup_with_options: bool = True) -> None:
+    """Refuse a body Kleinanzeigen rejects: Versand ja with no shipping option
+    (a 400 on ``shippingOptions``), or Versand nein that still carries some."""
+    for name, value in attributes.items():
+        if name.rsplit(".", 1)[-1] != "versand":
+            continue
+        values = [value] if isinstance(value, str) else list(value)
+        if "ja" in values and not codes:
+            raise ToolError(
+                f"{name} is ja (Versand möglich), and Kleinanzeigen then requires at least one "
+                "shipping option. Pass shipping: " + _shipping_hint() + ".")
+        if pickup_with_options and "nein" in values and codes:
+            raise ToolError(
+                f"{name} is nein (pickup only) but the ad would still carry shipping options "
+                f"{', '.join(codes)}. Pass shipping=[\"PICKUP\"] to drop them, or leave {name} out.")
+
+
 def _check_attributes(schema: dict, provided: dict, *, partial: bool = False) -> tuple:
     """Return (checked attributes, names we could not check against a value list)."""
     known = {attr["name"]: attr for attr in schema["attributes"] if attr["write"] in {"required", "optional"}}
@@ -280,7 +394,7 @@ def _check_attributes(schema: dict, provided: dict, *, partial: bool = False) ->
 
 def prepare_listing(schema: dict, *, title, description, category_id, location_id, price,
                     price_type, attributes, picture_urls, ad_type, poster_type, contact_name,
-                    phone, email) -> dict:
+                    phone, email, shipping=None) -> dict:
     """Validate one new ad against ``schema`` and return the normalized fields."""
     if schema["email_required"] and not email:
         raise ToolError("This category requires an account email. Set KLEINANZEIGEN_USER_EMAIL.")
@@ -301,7 +415,17 @@ def prepare_listing(schema: dict, *, title, description, category_id, location_i
         raise ToolError("location_id is required. Look one up with search_locations.")
     if location_id is not None and int(location_id) < 1:
         raise ToolError("location_id must be a positive id from search_locations.")
-    checked, unverified = _check_attributes(schema, attributes or {})
+    codes, unverified_shipping = _shipping(shipping)
+    attributes = dict(attributes or {})
+    versand = _versand_attr(schema)
+    if codes is not None:
+        attributes = _with_versand(schema, attributes, codes)
+    elif versand and versand["write"] == "required" and versand["name"] not in attributes:
+        raise ToolError(
+            f"This category requires shipping (its {versand['name']} attribute). Pass shipping: "
+            + _shipping_hint() + ".")
+    checked, unverified = _check_attributes(schema, attributes)
+    _check_shipping(checked, codes)
     return {
         "title": _line("title", title, required=schema["title_required"]),
         "description": _description(description, required=schema["description_required"]),
@@ -312,6 +436,8 @@ def prepare_listing(schema: dict, *, title, description, category_id, location_i
         "attributes": checked,
         "unverified_attributes": unverified,
         "picture_urls": _picture_urls(picture_urls),
+        "shipping_options": codes,
+        "unverified_shipping": unverified_shipping,
         "ad_type": _choice("ad_type", ad_type, schema["ad_types"], "OFFERED"),
         "poster_type": _choice("poster_type", poster_type, schema["poster_types"], "PRIVATE"),
         "contact_name": _line("contact_name", contact_name, required=False),
@@ -335,7 +461,11 @@ def build_ad_xml(fields: dict) -> str:
 
     ``pictures`` (each a list of ``(rel, href)`` links, as read from an ad)
     wins over ``picture_urls`` (new uploads, sent as one XXL link each). An
-    attribute value may be a list, for an ad that already holds several."""
+    attribute value may be a list, for an ad that already holds several.
+
+    ``shipping_options`` is sent when it is a list; an empty list is pickup
+    only. ``buy_now`` (read from an ad, never set on create) is sent back as
+    it was."""
     parts = []
     if fields.get("title"):
         parts.append(f"<ad:title>{escape(fields['title'])}</ad:title>")
@@ -381,6 +511,12 @@ def build_ad_xml(fields: dict) -> str:
     )
     if fields.get("attributes"):
         parts.append(f"<attr:attributes>{attrs}</attr:attributes>")
+    if fields.get("shipping_options") is not None:
+        options = "".join(f"<shipping:shipping-option id={quoteattr(code)}/>"
+                          for code in fields["shipping_options"])
+        parts.append(f"<shipping:shipping-options>{options}</shipping:shipping-options>")
+    if fields.get("buy_now") is not None:
+        parts.append(f'<payment:buy-now selected="{"true" if fields["buy_now"] else "false"}"/>')
     return _xml(parts)
 
 
@@ -397,6 +533,28 @@ def _location_of(ad: dict) -> Optional[str]:
     if isinstance(location_id, dict):
         location_id = api.unwrap(location_id)
     return str(location_id) if str(location_id or "").isdigit() else None
+
+
+def _shipping_of(ad: dict) -> Optional[list]:
+    """The ad's carrier codes; ``None`` when the ad has no shipping-options
+    node at all, so an update does not clear what it could not read."""
+    node = ad.get("shipping-options")
+    if not isinstance(node, dict):
+        return None
+    codes = []
+    for option in _as_list(node.get("shipping-option")):
+        code = option.get("id")
+        code = api.unwrap(code) if isinstance(code, dict) else code
+        if code and str(code) not in codes:
+            codes.append(str(code))
+    return codes
+
+
+def _buy_now_of(ad: dict) -> Optional[bool]:
+    node = ad.get("buy-now")
+    if not isinstance(node, dict) or node.get("selected") is None:
+        return None
+    return str(node["selected"]).lower() == "true"
 
 
 def ad_fields(ad: dict, email: Optional[str]) -> dict:
@@ -432,6 +590,8 @@ def ad_fields(ad: dict, email: Optional[str]) -> dict:
         "price": None if amount is None or amount == "" else _amount(amount),
         "pictures": pictures,
         "attributes": attributes,
+        "shipping_options": _shipping_of(ad),
+        "buy_now": _buy_now_of(ad),
     }
 
 
@@ -449,6 +609,8 @@ def merge_update(current: dict, changes: dict) -> dict:
         merged["pictures"] = [[("XXL", url)] for url in changes["picture_urls"]]
     if "attributes" in changes:
         merged["attributes"] = {**current["attributes"], **changes["attributes"]}
+    if "shipping_options" in changes:
+        merged["shipping_options"] = changes["shipping_options"]
     return merged
 
 
@@ -480,25 +642,10 @@ def update_diff(current: dict, changes: dict) -> dict:
     if "attributes" in changes:
         diff["attributes"] = {name: {"old": _one(current["attributes"].get(name)), "new": value}
                               for name, value in changes["attributes"].items()}
+    if "shipping_options" in changes:
+        diff["shipping"] = {"old": _shipping_view(current["shipping_options"]),
+                            "new": _shipping_view(changes["shipping_options"])}
     return diff
-
-
-# Fields an ad can carry that the posting schema does not list, so the update
-# body cannot send them back. Named in the preview when the ad has them.
-_NOT_RESENT = ("shipping-options", "buy-now")
-
-
-def _not_resent(ad: dict) -> list:
-    out = []
-    for key in _NOT_RESENT:
-        node = ad.get(key)
-        if key == "shipping-options":
-            present = bool(_as_list((node or {}).get("shipping-option")))
-        else:
-            present = isinstance(node, dict) and node.get("selected") == "true"
-        if present:
-            out.append(key)
-    return out
 
 
 def _ad_id(value) -> str:
@@ -639,6 +786,7 @@ async def create_listing(
     poster_type: Optional[str] = None,
     contact_name: Optional[str] = None,
     phone: Optional[str] = None,
+    shipping: Optional[list[str]] = None,
     confirm_token: Optional[str] = None,
 ) -> dict:
     """Publish one ad. Required fields are whatever that category's posting
@@ -651,6 +799,10 @@ async def create_listing(
     Args:
         category: Category id or name.
         location_id: From ``search_locations``.
+        shipping: ["PICKUP"] for pickup only, or carrier codes DHL_001 (2 kg),
+            DHL_002 (5), DHL_003 (10), DHL_005 (20), DHL_004 (31.5),
+            HERMES_001 (Päckchen), HERMES_002/003/004 (S/M/L). Needed when the
+            category has a Versand attribute, which it sets.
     """
     user = await account.require_account()
     category_id = categories.resolve(category)
@@ -660,11 +812,15 @@ async def create_listing(
         location_id=location_id, price=price, price_type=price_type,
         attributes=attributes, picture_urls=picture_urls, ad_type=ad_type,
         poster_type=poster_type, contact_name=contact_name, phone=phone, email=user.email,
+        shipping=shipping,
     )
     preview = {key: fields[key] for key in (
         "title", "category_id", "location_id", "price_type", "price", "attributes", "picture_urls")}
+    preview["shipping"] = _shipping_view(fields["shipping_options"])
     if fields["unverified_attributes"]:
         preview["unverified_attributes"] = fields["unverified_attributes"]
+    if fields["unverified_shipping"]:
+        preview["unverified_shipping"] = fields["unverified_shipping"]
     held = confirmation.hold(confirm_token, "create_listing", {"user": user.user_id, **fields}, preview)
     if held:
         return held
@@ -679,6 +835,8 @@ async def create_listing(
         result["warning"] = "The ad was accepted but no id came back. Check get_my_listings before posting again."
     if fields["unverified_attributes"]:
         result["unverified_attributes"] = fields["unverified_attributes"]
+    if fields["unverified_shipping"]:
+        result["unverified_shipping"] = fields["unverified_shipping"]
     return result
 
 
@@ -691,12 +849,14 @@ async def update_listing(
     price_type: Optional[str] = None,
     attributes: Optional[dict[str, str]] = None,
     picture_urls: Optional[list[str]] = None,
+    shipping: Optional[list[str]] = None,
     confirm_token: Optional[str] = None,
 ) -> dict:
     """Change one of your ads. The ad is read and sent back whole with only
-    the fields you pass changed; category, location, contact, pictures and
-    other attributes stay. ``picture_urls`` replaces all pictures. The preview
-    shows old and new values.
+    the fields you pass changed; category, location, contact, pictures,
+    shipping options and other attributes stay. ``picture_urls`` replaces all
+    pictures; ``shipping`` (as in ``create_listing``) replaces the shipping
+    options. The preview shows old and new values.
     Call without ``confirm_token`` first for a preview and a token; pass the
     token back with the same arguments only after the user explicitly approves.
 
@@ -714,8 +874,10 @@ async def update_listing(
         changes["picture_urls"] = _picture_urls(picture_urls)
     if (price is None) != (price_type is None):
         raise ToolError("Pass price and price_type together.")
-    if price is None and attributes is None and not changes:
-        raise ToolError("Pass at least one of title, description, price, attributes, picture_urls.")
+    codes, unverified_shipping = _shipping(shipping)
+    if price is None and attributes is None and codes is None and not changes:
+        raise ToolError(
+            "Pass at least one of title, description, price, attributes, picture_urls, shipping.")
     # The PUT replaces the whole ad, so it is built from the ad as it is now.
     ad = await _owned_ad(user, target)
     current = ad_fields(ad, user.email)
@@ -724,7 +886,7 @@ async def update_listing(
             "The ad as read back has no title or no location id, so a complete update body cannot "
             "be built. Change this ad on kleinanzeigen.de instead.")
     unverified = []
-    if price is not None or attributes is not None:
+    if price is not None or attributes is not None or codes is not None:
         schema = await _schema(int(current["category_id"]))
         if price is not None:
             if not schema["price_required"]:
@@ -739,27 +901,35 @@ async def update_listing(
             if not checked:
                 raise ToolError("attributes is empty. Omit it to leave attributes unchanged.")
             changes["attributes"] = checked
+        if codes is not None:
+            versand = _with_versand(schema, changes.get("attributes") or {}, codes)
+            if versand:
+                changes["attributes"] = versand
+            changes["shipping_options"] = codes
+    merged = merge_update(current, changes)
+    # Versand ja with no option is refused by Kleinanzeigen, so say so before a token.
+    _check_shipping(merged["attributes"], merged["shipping_options"],
+                    pickup_with_options="attributes" in changes)
     preview = {
         "id": target,
         "title": current["title"],
         "changes": update_diff(current, changes),
         "keeps_omitted_fields": "read from the ad and sent back unchanged",
+        "shipping": _shipping_view(merged["shipping_options"]),
     }
-    missing = _not_resent(ad)
-    if missing:
-        preview["not_resent"] = missing
-        preview["warning"] = (
-            "The ad has " + " and ".join(missing) + ", which the posting schema does not list and "
-            "the update body cannot carry. Whether Kleinanzeigen keeps them was not verified.")
+    if merged["buy_now"]:
+        preview["buy_now"] = "kept (Direkt kaufen)"
     if unverified:
         preview["unverified_attributes"] = unverified
+    if unverified_shipping:
+        preview["unverified_shipping"] = unverified_shipping
     held = confirmation.hold(
         confirm_token, "update_listing", {"user": user.user_id, "id": target, "changes": changes}, preview)
     if held:
         return held
     await api.send(
         "PUT", f"{api.BASE_URL}/users/{user.user_id}/ads/{target}.json",
-        content=build_ad_xml(merge_update(current, changes)).encode("utf-8"),
+        content=build_ad_xml(merged).encode("utf-8"),
         content_type="application/xml; charset=utf-8", account=user,
     )
     result = {"status": "updated", "id": target, "fields": sorted(changes)}

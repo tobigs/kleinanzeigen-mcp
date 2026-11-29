@@ -284,13 +284,30 @@ directories it may read.
 | Tool | What it does |
 |---|---|
 | `get_my_listings` | Your ads, paused ones included |
-| `create_listing` | Publish one ad. Required fields come from that category's posting schema |
-| `update_listing` | Change the fields you pass. The ad is read first and sent back whole, so everything else stays. The preview shows old and new values |
+| `create_listing` | Publish one ad. Required fields come from that category's posting schema. `shipping` is `["PICKUP"]` or one or more carrier codes |
+| `update_listing` | Change the fields you pass. The ad is read first and sent back whole, shipping options included, so everything else stays. The preview shows old and new values |
 | `pause_listing` / `activate_listing` | Take an ad offline, or put it back |
 | `delete_listing` | Permanent delete |
 | `upload_images` | Upload JPEG, PNG, GIF or WebP and return hosted URLs |
 | `get_messages` | Inbox, or one thread. Reading does not mark the thread loaded |
 | `send_message` | Reply in a thread, or write the first message on an ad |
+
+Shipping: Kleinanzeigen refuses an ad whose category says "Versand möglich"
+(`<category>.versand` = `ja`) and that carries no shipping option. Pass
+`shipping=["PICKUP"]` for pickup only, or carrier codes such as
+`["DHL_001", "HERMES_002"]`; the tool sets the Versand attribute to match.
+
+| Code | Package |
+|---|---|
+| `DHL_001`, `DHL_002`, `DHL_003`, `DHL_005`, `DHL_004` | DHL up to 2, 5, 10, 20, 31.5 kg |
+| `HERMES_001`, `HERMES_002`, `HERMES_003`, `HERMES_004` | Hermes Päckchen, S, M, L |
+
+`DHL_001` was read from live ads. The rest of the table and the XML body that
+sends the codes come from other open-source clients and were not yet confirmed
+by a create on this server; see
+[`docs/seller-capabilities.md`](docs/seller-capabilities.md#shipping-options).
+When Kleinanzeigen rejects a write with a 4xx, the error carries the server's
+whole answer, so you can see which field it refused.
 
 The limits, the live status codes, and the things this server will not do are
 in [`docs/seller-capabilities.md`](docs/seller-capabilities.md).

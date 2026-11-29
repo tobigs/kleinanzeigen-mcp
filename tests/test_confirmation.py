@@ -17,7 +17,8 @@ PC = posting_metadata(attributes=[
 ])
 LISTING = dict(title="Grafikkarte", description="Funktionstüchtig", category=225, location_id=3331,
                price=12.5, price_type="VB",
-               attributes={"pc_zubehoer_software.art": "grafikkarten", "pc_zubehoer_software.versand": "ja"})
+               attributes={"pc_zubehoer_software.art": "grafikkarten", "pc_zubehoer_software.versand": "ja"},
+               shipping=["DHL_001"])
 
 
 @pytest.fixture
@@ -140,6 +141,13 @@ async def test_a_token_is_bound_to_its_action_and_arguments(ka, call, account_ap
     create = (await call("create_listing", **LISTING))["confirm_token"]
     with pytest.raises(ToolFailed, match="does not match"):
         await call("create_listing", confirm_token=create, **{**LISTING, "price": 99})
+    for other in (["HERMES_001"], ["DHL_001", "HERMES_001"]):
+        with pytest.raises(ToolFailed, match="does not match"):
+            await call("create_listing", confirm_token=create, **{**LISTING, "shipping": other})
+
+    ships = (await call("update_listing", ad_id=7, shipping=["DHL_001"]))["confirm_token"]
+    with pytest.raises(ToolFailed, match="does not match"):
+        await call("update_listing", ad_id=7, shipping=["DHL_002"], confirm_token=ships)
 
     reply = (await call("send_message", text="Ja", conversation_id="c1"))["confirm_token"]
     with pytest.raises(ToolFailed, match="does not match"):

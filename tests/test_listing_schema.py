@@ -34,7 +34,7 @@ def fields(schema, **overrides):
                     "pc_zubehoer_software.art": "grafikkarten",
                     "pc_zubehoer_software.versand": "ja",
                 }, picture_urls=None, ad_type=None, poster_type=None, contact_name=None, phone=None,
-                email="a@b.de")
+                email="a@b.de", shipping=["DHL_001"])
     base.update(overrides)
     return seller.prepare_listing(seller.parse_schema(schema), **base)
 
@@ -55,7 +55,7 @@ def test_title_markup_is_escaped():
 
 def test_missing_required_attribute_names_the_allowed_values():
     with pytest.raises(ToolError, match="pc_zubehoer_software.versand"):
-        fields(PC, attributes={"pc_zubehoer_software.art": "grafikkarten"})
+        fields(PC, attributes={"pc_zubehoer_software.art": "grafikkarten"}, shipping=None)
 
 
 def test_an_unknown_attribute_value_is_rejected():
@@ -110,3 +110,73 @@ def test_an_update_body_is_the_whole_ad_with_the_change_applied():
     assert "<attr:value>x</attr:value><attr:value>y</attr:value>" in xml
     cleared = seller.build_ad_xml(seller.merge_update(current, {"picture_urls": []}))
     assert "<pic:pictures></pic:pictures>" in cleared and "Alt" in cleared
+
+
+ART = {"pc_zubehoer_software.art": "grafikkarten"}
+
+
+def test_pickup_only_sets_versand_nein_and_sends_no_option():
+    prepared = fields(PC, attributes=ART, shipping=["PICKUP"])
+    assert prepared["shipping_options"] == []
+    assert prepared["attributes"]["pc_zubehoer_software.versand"] == "nein"
+    xml = seller.build_ad_xml(prepared)
+    assert "<shipping:shipping-options></shipping:shipping-options>" in xml
+    assert "<attr:value>nein</attr:value>" in xml and "buy-now" not in xml
+    assert 'xmlns:shipping="http://www.ebayclassifiedsgroup.com/schema/shipping/v1"' in xml
+
+
+def test_several_options_are_sent_in_order_once_each():
+    prepared = fields(PC, attributes=ART, shipping=["HERMES_001", "dhl_2", "DHL_001", "Hermes_L"])
+    assert prepared["shipping_options"] == ["HERMES_001", "DHL_001", "HERMES_004"]
+    assert prepared["attributes"]["pc_zubehoer_software.versand"] == "ja"
+    assert prepared["unverified_shipping"] == []
+    xml = seller.build_ad_xml(prepared)
+    assert ('<shipping:shipping-options><shipping:shipping-option id="HERMES_001"/>'
+            '<shipping:shipping-option id="DHL_001"/><shipping:shipping-option id="HERMES_004"/>'
+            "</shipping:shipping-options>") in xml
+    # after the attributes, where the app's own body puts it
+    assert xml.index("<attr:attributes>") < xml.index("<shipping:shipping-options>")
+
+
+def test_a_code_of_the_known_shape_is_sent_but_marked_unverified():
+    prepared = fields(PC, attributes=ART, shipping=["DHL_009"])
+    assert prepared["shipping_options"] == ["DHL_009"]
+    assert prepared["unverified_shipping"] == ["DHL_009"]
+
+
+def test_a_category_without_versand_takes_options_without_the_attribute():
+    prepared = fields(GIFT, price=None, price_type=None, attributes={}, shipping=["DHL_001"])
+    assert prepared["attributes"] == {}
+    assert '<shipping:shipping-option id="DHL_001"/>' in seller.build_ad_xml(prepared)
+    assert fields(GIFT, price=None, price_type=None, attributes={}, shipping=None)["shipping_options"] is None
+    assert "shipping-options" not in seller.build_ad_xml(
+        fields(GIFT, price=None, price_type=None, attributes={}, shipping=None))
+
+
+@pytest.mark.parametrize("shipping, attributes, message", [
+    ([], ART, "shipping cannot be empty"),
+    ([""], ART, "shipping cannot be empty"),
+    (["PICKUP", "DHL_001"], ART, "cannot be combined"),
+    (["UPS"], ART, "Unknown shipping option 'UPS'.*DHL_001 \\(DHL bis 2 kg"),
+    (["DHL_001"], {**ART, "pc_zubehoer_software.versand": "nein"}, "contradicts shipping"),
+    (["PICKUP"], {**ART, "pc_zubehoer_software.versand": "ja"}, "contradicts shipping"),
+    (None, {**ART, "pc_zubehoer_software.versand": "ja"}, "requires at least one shipping option"),
+    (None, ART, "requires shipping .*pc_zubehoer_software.versand"),
+])
+def test_bad_shipping_is_refused_before_anything_is_sent(shipping, attributes, message):
+    with pytest.raises(ToolError, match=message):
+        fields(PC, attributes=attributes, shipping=shipping)
+
+
+def test_pickup_is_refused_where_versand_has_no_nein():
+    only_ja = posting_metadata(attributes=[("x.versand", "required", [("ja", "Ja")])])
+    with pytest.raises(ToolError, match="has no value 'nein'"):
+        fields(only_ja, attributes={}, shipping=["PICKUP"])
+
+
+def test_an_update_body_keeps_shipping_and_buy_now_and_skips_what_it_could_not_read():
+    base = {"title": "Alt", "category_id": "225", "location_id": "3331", "attributes": {}, "pictures": []}
+    xml = seller.build_ad_xml({**base, "shipping_options": ["DHL_001"], "buy_now": False})
+    assert '<shipping:shipping-option id="DHL_001"/>' in xml and '<payment:buy-now selected="false"/>' in xml
+    unread = seller.build_ad_xml({**base, "shipping_options": None, "buy_now": None})
+    assert "shipping-options" not in unread and "buy-now" not in unread

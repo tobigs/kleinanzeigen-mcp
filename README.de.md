@@ -293,8 +293,25 @@ Argumenten, und läuft nach 10 Minuten ab. `upload_images` braucht kein Benutzer
 `KA_UPLOAD_ROOTS` begrenzt die Verzeichnisse, aus denen gelesen werden darf.
 
 `update_listing` liest die Anzeige zuerst und schickt sie vollständig zurück,
-nur mit den übergebenen Feldern geändert; die Vorschau zeigt alten und neuen
-Wert.
+Versandoptionen eingeschlossen, nur mit den übergebenen Feldern geändert; die
+Vorschau zeigt alten und neuen Wert.
+
+Versand: Kleinanzeigen lehnt eine Anzeige ab, deren Kategorie „Versand möglich“
+angibt (`<kategorie>.versand` = `ja`) und die keine Versandoption trägt. Gib
+`shipping=["PICKUP"]` für „Nur Abholung“ an oder Versandcodes wie
+`["DHL_001", "HERMES_002"]`; das Tool setzt das Versand-Attribut passend.
+
+| Code | Paket |
+|---|---|
+| `DHL_001`, `DHL_002`, `DHL_003`, `DHL_005`, `DHL_004` | DHL bis 2, 5, 10, 20, 31,5 kg |
+| `HERMES_001`, `HERMES_002`, `HERMES_003`, `HERMES_004` | Hermes Päckchen, S, M, L |
+
+`DHL_001` stammt aus echten Anzeigen. Der Rest der Tabelle und der XML-Teil,
+der die Codes sendet, stammen aus anderen Open-Source-Clients und sind mit
+diesem Server noch nicht durch ein echtes Einstellen bestätigt; siehe
+[`docs/seller-capabilities.md`](docs/seller-capabilities.md#shipping-options).
+Lehnt Kleinanzeigen einen Schreibaufruf mit einem 4xx ab, enthält der Fehler die
+vollständige Antwort des Servers, damit du siehst, welches Feld abgelehnt wurde.
 
 Die Werkzeuge sind `get_my_listings`, `create_listing`, `update_listing`,
 `pause_listing`, `activate_listing`, `delete_listing`, `upload_images`,

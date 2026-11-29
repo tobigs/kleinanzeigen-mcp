@@ -17,8 +17,8 @@ limitation column.
 | Tool | Support | Auth | Evidence | Limitation |
 |---|---|---|---|---|
 | `get_my_listings` | partial | user token | `GET /api/users/{id}/ads.json` → 401, "Authentication is mandatory for /users resource" | Not called with a real token. The response shape is the same ads collection search uses. The request asks for the app's `_in` field list so paused ads still carry status, price and pictures |
-| `create_listing` | partial | user token | `POST /api/users/{id}/ads.json` → 401. `GET /api/ads/metadata/{category}.json` → 200 for categories 192, 225 and 173 | The XML body follows that schema and was not submitted live, so a 2xx create is not confirmed |
-| `update_listing` | partial | user token | `PUT /api/users/{id}/ads/{adId}.json` → 401 | Read-modify-write: the tool GETs `/api/users/{id}/ads/{adId}.json`, applies your changes and PUTs the whole ad (title, description, contact name, email, phone, poster and ad type, category, location, price, every picture link and every attribute), so a full-replace PUT keeps what you did not change. The preview shows old and new values. Shipping options and buy-now are not in the posting schema, so they are not sent back; the preview lists them under `not_resent` when the ad has them. An ad read back without a location id is refused. Not submitted live, so whether title and description round-trip without re-escaping was not verified |
+| `create_listing` | partial | user token | `POST /api/users/{id}/ads.json` → 401. `GET /api/ads/metadata/{category}.json` → 200 for categories 192, 225 and 173 | The XML body follows that schema and was not submitted live, so a 2xx create is not confirmed. Shipping options are sent as described under [Shipping options](#shipping-options); a create whose Versand attribute is `ja` without one is refused before any token |
+| `update_listing` | partial | user token | `PUT /api/users/{id}/ads/{adId}.json` → 401 | Read-modify-write: the tool GETs `/api/users/{id}/ads/{adId}.json`, applies your changes and PUTs the whole ad (title, description, contact name, email, phone, poster and ad type, category, location, price, every picture link and every attribute), so a full-replace PUT keeps what you did not change. The preview shows old and new values. The ad's shipping options and its buy-now flag are sent back as read (see [Shipping options](#shipping-options)); `shipping` replaces the options. An ad read back with Versand `ja` but no readable shipping option is refused until `shipping` is passed. An ad read back without a location id is refused. Not submitted live, so whether title and description round-trip without re-escaping was not verified |
 | `delete_listing` | partial | user token | `DELETE /api/users/{id}/ads/{adId}` → 401 | The route exists. A real delete was not performed. A `confirm_token` from the preview is required, and the tool reads the ad first so the preview shows its title |
 | `pause_listing` | partial | user token | `PUT /api/users/{id}/ads/paused/{adId}.json` → 401 | The route exists. A real pause was not performed |
 | `activate_listing` | partial | user token | `PUT /api/users/{id}/ads/active/{adId}.json` → 401 | The route exists. A real activation was not performed |
@@ -83,6 +83,33 @@ rules. Checked live:
 
 `picture_urls` have to be `https` links on `img.kleinanzeigen.de`, which is
 where `upload_images` points.
+
+## Shipping options
+
+A user-approved create was rejected because Kleinanzeigen wanted at least one
+shipping option, and the tool had no field for it. This is how shipping is now
+sent, and how sure each part is. Nothing here was submitted live by this
+server; no login was available when it was written.
+
+| Part | What the server does | Source | Confidence |
+|---|---|---|---|
+| Read shape | An ad carries `shipping-options.shipping-option[].id`, e.g. `DHL_001`, and `buy-now.selected` (`"true"`/`"false"`) | Live public ad JSON (`GET /api/ads/{id}.json`, see `search_api.md`), mirrored in `tests/samples.py` | Verified for public ads. Assumed the same on `GET /api/users/{id}/ads/{adId}.json` |
+| Pickup vs. shipping | A category attribute `<category>.versand`, `ja` = Versand möglich, `nein` = Nur Abholung. `shipping=["PICKUP"]` sets `nein`, carrier codes set `ja` | Live posting schema for category 225 (`pc_zubehoer_software.versand`, required, ja/nein). Same reading in SecondHandler and Advanced_ML | Verified that the attribute exists and is required in 225. That `ja` needs an option is from the next row |
+| `ja` needs an option | Refused locally before a token | Advanced_ML commit `aefff21f`: the app API answered 400 `shippingOptions` to `versand=ja` with an empty `<shipping:shipping-options/>`; the reported failed create | Reported twice, not reproduced here |
+| Write element | `<shipping:shipping-options><shipping:shipping-option id="DHL_001"/>…</shipping:shipping-options>` after `<attr:attributes>`, namespace `xmlns:shipping="http://www.ebayclassifiedsgroup.com/schema/shipping/v1"`. Pickup sends the element empty | Advanced_ML `build_ad_xml` (built from a capture of the Android app, 201 on create) | Inferred from one third-party client |
+| Carrier codes | `DHL_001` 2 kg, `DHL_002` 5 kg, `DHL_003` 10 kg, `DHL_005` 20 kg, `DHL_004` 31.5 kg, `HERMES_001` Päckchen, `HERMES_002` S, `HERMES_003` M, `HERMES_004` L | kleinanzeigen-bot `CARRIER_CODE_BY_OPTION` (the web form's codes); `DHL_001` also seen on live ads | `DHL_001` verified, the others inferred. A code of the same shape (`DHL_009`) is sent and reported as `unverified_shipping`; anything else is refused |
+| Shipping price | Not sent. The price follows from the carrier code | kleinanzeigen-bot marks individual shipping costs as no longer supported | Inferred |
+| Buy-now | `update_listing` sends back `<payment:buy-now selected="true|false"/>` (namespace `payment/v1`) as read. `create_listing` does not send it and has no buy-now argument | Advanced_ML and monkrel/kleinanzeigen-api both send `selected="false"` on create | `false` inferred from two clients. Whether `true` round-trips, or needs more fields, is unknown |
+
+A category without a Versand attribute takes `shipping` as given and adds no
+attribute. An ad whose read-back JSON has no `shipping-options` node at all is
+sent back without the element, so the update does not clear options it could
+not read.
+
+When Kleinanzeigen answers a write with a 4xx other than 401, 403, 404 or 429,
+the error carries the parsed `message` texts and the server's whole answer
+(compact JSON or collapsed text, up to 4000 characters), so a refused field
+such as `shippingOptions` is visible to the caller.
 
 ## Read and write
 

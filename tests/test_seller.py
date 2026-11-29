@@ -43,7 +43,7 @@ async def approved(call, tool, **args):
 
 def _listing(**kwargs):
     base = dict(title="Grafikkarte", description="Funktionstüchtig", category=225, location_id=3331,
-                price=12.5, price_type="VB", attributes=ATTRS)
+                price=12.5, price_type="VB", attributes=ATTRS, shipping=["DHL_001"])
     base.update(kwargs)
     return base
 
@@ -130,7 +130,8 @@ async def test_create_previews_then_posts_the_schema_body(ka, call, signed_in):
 async def test_create_rejects_a_bad_attribute_before_posting(ka, call, signed_in):
     ka.on(API, "/api/ads/metadata/225.json", PC)
     with pytest.raises(ToolFailed, match="pc_zubehoer_software.versand"):
-        await call("create_listing", **_listing(attributes={"pc_zubehoer_software.art": "grafikkarten"}))
+        await call("create_listing", **_listing(attributes={"pc_zubehoer_software.art": "grafikkarten"},
+                                                shipping=None))
     assert [request.method for request in ka.requests] == ["GET"]
 
 
@@ -248,8 +249,9 @@ def _full_ad():
     full = ad(7, "Grafikkarte", price=80, description="Wie neu", category="225", attributes=[
         attribute("pc_zubehoer_software.art", "Art", "grafikkarten", "Grafikkarten"),
         attribute("pc_zubehoer_software.versand", "Versand", "ja", "Ja"),
-    ])
-    full.update({"email": {"value": "a@b.de"}, "phone": {"value": "0151"}, "poster-type": {"value": "PRIVATE"}})
+    ], shipping=("DHL_001", "HERMES_002"))
+    full.update({"email": {"value": "a@b.de"}, "phone": {"value": "0151"}, "poster-type": {"value": "PRIVATE"},
+                 "buy-now": {"selected": "true"}})
     return wrapped("ad", full)
 
 
@@ -321,13 +323,100 @@ async def test_an_attribute_only_update_puts_the_whole_ad(full_ad, call):
     assert "grafikkarten" not in body
 
 
-async def test_an_update_names_pictures_and_shipping_it_cannot_resend(ka, call, signed_in):
+async def test_an_update_shows_old_and_new_pictures_and_keeps_shipping(ka, call, signed_in):
     ka.on(API, "/api/users/42/ads/7.json", detail(7, "Bike"))
     preview = await call("update_listing", ad_id=7, picture_urls=["https://img.kleinanzeigen.de/new"])
     old = preview["changes"]["picture_urls"]["old"]
     assert len(old) == 2 and old[0].endswith("7-0?rule=$_59.AUTO")
     assert preview["changes"]["picture_urls"]["new"] == ["https://img.kleinanzeigen.de/new"]
-    assert preview["not_resent"] == ["shipping-options"]
+    assert preview["shipping"] == ["DHL_001 (DHL bis 2 kg, klein)"]
+    assert "not_resent" not in preview and "warning" not in preview
+
+
+async def test_an_update_sends_back_the_shipping_options_and_buy_now(full_ad, call):
+    preview = await call("update_listing", ad_id=7, title="Neu")
+    assert preview["changes"] == {"title": {"old": "Grafikkarte", "new": "Neu"}}
+    assert preview["shipping"] == ["DHL_001 (DHL bis 2 kg, klein)", "HERMES_002 (Hermes S, klein)"]
+    assert preview["buy_now"] == "kept (Direkt kaufen)"
+    await approved(call, "update_listing", ad_id=7, title="Neu")
+    body = _put_body(full_ad)
+    _kept(body, title="Neu")
+    assert ('<shipping:shipping-options><shipping:shipping-option id="DHL_001"/>'
+            '<shipping:shipping-option id="HERMES_002"/></shipping:shipping-options>') in body
+    assert '<payment:buy-now selected="true"/>' in body
+    assert 'xmlns:shipping="http://www.ebayclassifiedsgroup.com/schema/shipping/v1"' in body
+    assert 'xmlns:payment="http://www.ebayclassifiedsgroup.com/schema/payment/v1"' in body
+
+
+async def test_an_update_replaces_the_shipping_options(full_ad, call):
+    preview = await call("update_listing", ad_id=7, shipping=["HERMES_003"])
+    assert preview["changes"]["shipping"] == {
+        "old": ["DHL_001 (DHL bis 2 kg, klein)", "HERMES_002 (Hermes S, klein)"],
+        "new": ["HERMES_003 (Hermes M, mittel)"]}
+    await approved(call, "update_listing", ad_id=7, shipping=["HERMES_003"])
+    body = _put_body(full_ad)
+    _kept(body)
+    assert ('<shipping:shipping-options><shipping:shipping-option id="HERMES_003"/>'
+            '</shipping:shipping-options>') in body and "DHL_001" not in body
+
+
+async def test_an_update_to_pickup_only_clears_the_options_and_sets_versand(full_ad, call):
+    preview = await call("update_listing", ad_id=7, shipping=["PICKUP"])
+    assert preview["changes"]["shipping"]["new"] == "PICKUP (Nur Abholung)"
+    assert preview["changes"]["attributes"] == {
+        "pc_zubehoer_software.versand": {"old": "ja", "new": "nein"}}
+    await approved(call, "update_listing", ad_id=7, shipping=["PICKUP"])
+    body = _put_body(full_ad)
+    assert "<shipping:shipping-options></shipping:shipping-options>" in body
+    assert ('<attr:attribute name="pc_zubehoer_software.versand">'
+            "<attr:value>nein</attr:value></attr:attribute>") in body
+
+
+async def test_an_update_refuses_versand_nein_that_keeps_options(full_ad, call):
+    with pytest.raises(ToolFailed, match=r'shipping=\["PICKUP"\]'):
+        await call("update_listing", ad_id=7, attributes={"pc_zubehoer_software.versand": "nein"})
+    with pytest.raises(ToolFailed, match="contradicts shipping"):
+        await call("update_listing", ad_id=7, shipping=["DHL_001"],
+                   attributes={"pc_zubehoer_software.versand": "nein"})
+    assert all(request.method == "GET" for request in full_ad.requests)
+
+
+async def test_an_update_of_a_shipping_ad_without_readable_options_asks_for_them(ka, call, signed_in):
+    broken = ad(7, "Bike", category="225", attributes=[
+        attribute("pc_zubehoer_software.versand", "Versand", "ja", "Ja")])
+    del broken["shipping-options"]
+    ka.on(API, "/api/users/42/ads/7.json", wrapped("ad", broken))
+    with pytest.raises(ToolFailed, match="requires at least one shipping option"):
+        await call("update_listing", ad_id=7, title="Neu")
+    assert all(request.method == "GET" for request in ka.requests)
+
+
+async def test_create_previews_and_posts_the_shipping_options(ka, call, signed_in):
+    ka.on(API, "/api/ads/metadata/225.json", PC)
+    args = _listing(shipping=["dhl_001", "Hermes_S"], attributes={"pc_zubehoer_software.art": "grafikkarten"})
+    preview = await call("create_listing", **args)
+    assert preview["shipping"] == ["DHL_001 (DHL bis 2 kg, klein)", "HERMES_002 (Hermes S, klein)"]
+    assert preview["attributes"]["pc_zubehoer_software.versand"] == "ja"
+    ka.on(API, "/api/users/42/ads.json", httpx.Response(
+        201, headers={"Location": "https://api.kleinanzeigen.de/api/users/42/ads/99.json"}))
+    await call("create_listing", confirm_token=preview["confirm_token"], **args)
+    body = [request for request in ka.requests if request.method == "POST"][-1].content.decode()
+    assert ('<shipping:shipping-options><shipping:shipping-option id="DHL_001"/>'
+            '<shipping:shipping-option id="HERMES_002"/></shipping:shipping-options>') in body
+    assert "buy-now" not in body
+
+
+async def test_a_rejected_create_shows_the_whole_server_answer(ka, call, signed_in):
+    ka.on(API, "/api/ads/metadata/225.json", PC)
+    error = {"{http://www.ebayclassifiedsgroup.com/schema/types/v1}api-base-error": {"value": {
+        "api-errors": {"api-error": [{"message": "may not be empty", "field": "shippingOptions",
+                                      "detail": "x" * 600}]}}}}
+    ka.on(API, "/api/users/42/ads.json", httpx.Response(400, json=error))
+    with pytest.raises(ToolFailed) as failed:
+        await approved(call, "create_listing", **_listing())
+    text = str(failed.value)
+    assert "rejected the listing request (400): may not be empty" in text
+    assert '"field":"shippingOptions"' in text and "x" * 600 in text
 
 
 async def test_an_update_without_a_location_is_refused(ka, call, signed_in):
