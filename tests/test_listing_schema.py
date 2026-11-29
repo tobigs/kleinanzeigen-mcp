@@ -206,3 +206,119 @@ def test_an_unreadable_shipping_node_is_never_sent_as_an_empty_element():
     merged = seller.merge_update({**base, "shipping_options": None, "shipping_unreadable": True},
                                  {"shipping_options": ["DHL_001"]})
     assert '<shipping:shipping-option id="DHL_001"/>' in seller.build_ad_xml(merged)
+
+
+@pytest.mark.parametrize("url, expected_ext", [
+    ("https://img.kleinanzeigen.de/api/v1/prod-ads/images/07/abc?rule=$_59.AUTO", "AUTO"),
+    ("https://img.kleinanzeigen.de/api/v1/prod-ads/images/07/abc?rule=$_57.JPG", "JPG"),
+    ("https://img.kleinanzeigen.de/api/v1/prod-ads/images/07/abc?rule=$_{imageId}.JPG", "JPG"),
+    ("https://img.kleinanzeigen.de/api/v1/prod-ads/images/07/abc?AccessKeyId=key&jwt=tok", "JPG"),
+    ("https://img.kleinanzeigen.de/api/v1/prod-ads/images/07/abc", "JPG"),
+])
+def test_uncached_picture_urls_expand_to_all_six_live_relations(url, expected_ext):
+    prepared = fields(PC, picture_urls=[url])
+    xml = seller.build_ad_xml(prepared)
+    base = "https://img.kleinanzeigen.de/api/v1/prod-ads/images/07/abc"
+    for rel, rule in (
+        ("thumbnail", "$_0"),
+        ("teaser", "$_2"),
+        ("large", "$_1"),
+        ("extraLarge", "$_59"),
+        ("XXL", "$_57"),
+        ("canonicalUrl", "$_{imageId}"),
+    ):
+        assert f'<pic:link rel="{rel}" href="{base}?rule={rule}.{expected_ext}"/>' in xml
+    # shipping options remain intact alongside pictures
+    assert '<shipping:shipping-option id="DHL_001"/>' in xml
+
+
+def test_cached_upload_links_are_emitted_verbatim_for_create_and_update():
+    base = "https://img.kleinanzeigen.de/api/v1/prod-ads/images/ab/xyz"
+    server_links = [
+        ("thumbnail", f"{base}?rule=$_0.JPG&set=1"),
+        ("large", f"{base}?rule=$_1.JPG&set=1"),
+        ("XXL", f"{base}?rule=$_57.JPG&set=1"),
+        ("canonicalUrl", f"{base}?rule=$_canon.JPG&set=1"),
+    ]
+    seller._remember_picture_links(server_links)
+    # passing any returned variant (or base URL) recovers the exact server link list
+    for passed in (f"{base}?rule=$_57.JPG&set=1", f"{base}?rule=$_1.JPG&set=1", base):
+        xml = seller.build_ad_xml(fields(PC, picture_urls=[passed]))
+        assert f'<pic:link rel="thumbnail" href="{base}?rule=$_0.JPG&amp;set=1"/>' in xml
+        assert f'<pic:link rel="canonicalUrl" href="{base}?rule=$_canon.JPG&amp;set=1"/>' in xml
+        assert 'rel="teaser"' not in xml
+
+    current = {
+        "title": "Alt", "description": "Text", "contact_name": "Max", "email": "a@b.de", "phone": None,
+        "poster_type": "PRIVATE", "ad_type": "OFFERED", "category_id": "225", "location_id": "3331",
+        "price_type": "SPECIFIED_AMOUNT", "price": "10.00", "pictures": [],
+        "attributes": {"pc_zubehoer_software.versand": ["ja"]},
+        "shipping_options": ["DHL_001"], "shipping_unreadable": False, "buy_now": True,
+    }
+    updated_xml = seller.build_ad_xml(seller.merge_update(current, {"picture_urls": [f"{base}?rule=$_57.JPG&set=1"]}))
+    assert f'<pic:link rel="canonicalUrl" href="{base}?rule=$_canon.JPG&amp;set=1"/>' in updated_xml
+    assert '<shipping:shipping-option id="DHL_001"/>' in updated_xml
+    assert '<payment:buy-now selected="true"/>' in updated_xml
+
+
+def test_ad_fields_unwraps_jaxb_picture_links():
+    raw_ad = {
+        "title": {"value": "Ring"},
+        "category": {"id": "405"},
+        "locations": {"location": [{"id": "6473"}]},
+        "pictures": {"picture": [{"link": [
+            {"rel": {"value": "thumbnail"}, "href": {"value": "https://img.kleinanzeigen.de/a?rule=$_0.JPG"}},
+            {"rel": "canonicalUrl", "href": "https://img.kleinanzeigen.de/a?rule=$_{imageId}.JPG"},
+        ]}]},
+    }
+    parsed = seller.ad_fields(raw_ad, "a@b.de")
+    assert parsed["pictures"] == [[
+        ("thumbnail", "https://img.kleinanzeigen.de/a?rule=$_0.JPG"),
+        ("canonicalUrl", "https://img.kleinanzeigen.de/a?rule=$_{imageId}.JPG"),
+    ]]
+
+
+@pytest.mark.parametrize("bad_url", [
+    "https://img.kleinanzeigen.de",
+    "https://user:pass@img.kleinanzeigen.de/api/v1/prod-ads/images/ab/abc",
+    "https://img.kleinanzeigen.de:8443/api/v1/prod-ads/images/ab/abc",
+    "https://img.kleinanzeigen.de/api/v1/prod-ads/images/ab/abc\n",
+    "https://img.kleinanzeigen.de/api/v1/prod-ads/images/ab/abc\x00",
+    "https://img.kleinanzeigen.de/api/v1/prod-ads/images/ab/abc def",
+])
+def test_picture_url_validation_rejects_userinfo_ports_empty_paths_and_control_chars(bad_url):
+    with pytest.raises(ToolError, match="img.kleinanzeigen.de"):
+        fields(PC, picture_urls=[bad_url])
+
+
+def test_explicit_cdn_rule_url_is_not_overridden_by_cached_upload_jwts(monkeypatch):
+    base = "https://img.kleinanzeigen.de/api/v1/prod-ads/images/ab/xyz"
+    seller._remember_picture_links([
+        ("XXL", f"{base}?AccessKeyId=key&jwt=oldjwt"),
+        ("canonicalUrl", f"{base}?rule=$_{{imageId}}.JPG"),
+    ])
+    # An explicit ?rule=$_59.AUTO CDN URL expands with .AUTO instead of replaying signed upload JWTs
+    resolved = seller._resolve_picture_links(f"{base}?rule=$_59.AUTO")
+    assert ("XXL", f"{base}?rule=$_57.AUTO") in resolved
+    assert all("oldjwt" not in href for _, href in resolved)
+
+    # Expired cache entries fall back to CDN rule expansion instead of stale JWTs
+    now = seller.time.monotonic()
+    monkeypatch.setattr(seller.time, "monotonic", lambda: now + seller._UPLOAD_CACHE_TTL + 1)
+    expired = seller._resolve_picture_links(f"{base}?AccessKeyId=key&jwt=oldjwt")
+    assert ("XXL", f"{base}?rule=$_57.JPG") in expired
+    assert ("canonicalUrl", f"{base}?rule=$_{{imageId}}.JPG") in expired
+
+
+def test_picture_links_filters_non_image_host_and_rejects_empty():
+    ns = "{http://www.ebayclassifiedsgroup.com/schema/picture/v1}"
+    mixed = {f"{ns}picture": {"value": {"link": [
+        {"rel": "thumbnail", "href": "http://evil.example/x.jpg"},
+        {"rel": "XXL", "href": "https://img.kleinanzeigen.de/api/v1/prod-ads/images/ab/ok?rule=$_57.JPG"},
+    ]}}}
+    assert seller._picture_links(mixed) == [
+        ("XXL", "https://img.kleinanzeigen.de/api/v1/prod-ads/images/ab/ok?rule=$_57.JPG")
+    ]
+    bad = {f"{ns}picture": {"value": {"link": [{"rel": "XXL", "href": "https://evil.example/x.jpg"}]}}}
+    with pytest.raises(ToolError, match="no image URL"):
+        seller._picture_links(bad)

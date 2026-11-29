@@ -171,7 +171,13 @@ def _refresh_token(stored: dict) -> str:
 
 
 def _expired(stored: dict) -> bool:
-    return not stored.get("access_token") or time.time() >= float(stored.get("expires_at") or 0) - 60
+    if not stored.get("access_token"):
+        return True
+    try:
+        expires_at = float(stored.get("expires_at") or 0)
+    except (TypeError, ValueError):
+        return True
+    return time.time() >= expires_at - 60
 
 
 async def require_account() -> Account:
@@ -202,6 +208,17 @@ async def require_account() -> Account:
     if access and email:
         return _account(await lookup_user_id(email, access), email, access)
     raise ToolError(AUTH_HELP)
+
+
+async def optional_account() -> Optional[Account]:
+    """The configured account when signed in, or ``None`` when no login is
+    configured or refresh cannot run. Lets routes that also accept the app
+    credential alone (such as picture upload) match the mobile app's headers
+    when an account is ready without breaking anonymous uploads."""
+    try:
+        return await require_account()
+    except (ToolError, httpx.HTTPError, ValueError):
+        return None
 
 
 async def refresh_login(refresh_token: str, previous: Optional[dict] = None) -> dict:
@@ -293,16 +310,22 @@ async def _token_request(payload: dict) -> dict:
     """POST the Auth0 token endpoint with plain httpx. No app Basic header and
     no retry: an authorization code works once."""
     await api._pace()
-    response = await api.client.post(TOKEN_URL, json=payload, headers={
-        "accept": "application/json",
-        "user-agent": api.KA_CLIENT,
-    })
+    try:
+        response = await api.client.post(TOKEN_URL, json=payload, headers={
+            "accept": "application/json",
+            "user-agent": api.KA_CLIENT,
+        })
+    except httpx.HTTPError as exc:
+        raise ToolError(f"Could not reach the login token endpoint ({type(exc).__name__}).") from exc
     if response.status_code != 200:
         raise ToolError(
             f"The login token endpoint returned {response.status_code}. "
             "Sign in again with python -m kleinanzeigen.login."
         )
-    data = response.json()
+    try:
+        data = response.json()
+    except (ValueError, UnicodeError) as exc:
+        raise ToolError("The login token endpoint did not return valid JSON.") from exc
     if not isinstance(data, dict):
         raise ToolError("The login token endpoint did not return a JSON object.")
     return data

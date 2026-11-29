@@ -113,9 +113,14 @@ def posting_metadata(*, attributes=(), price=True, dependencies=()):
 
 def picture(url):
     ns = "{http://www.ebayclassifiedsgroup.com/schema/picture/v1}"
+    base = url.split("?", 1)[0]
     return {f"{ns}picture": {"value": {"link": [
-        {"rel": "large", "href": url + "?rule=small"},
-        {"rel": "XXL", "href": url},
+        {"rel": "thumbnail", "href": base + "?AccessKeyId=test&jwt=thumb"},
+        {"rel": "teaser", "href": base + "?AccessKeyId=test&jwt=teaser"},
+        {"rel": "large", "href": base + "?AccessKeyId=test&jwt=large"},
+        {"rel": "extraLarge", "href": base + "?AccessKeyId=test&jwt=xl"},
+        {"rel": "XXL", "href": base + "?AccessKeyId=test&jwt=xxl"},
+        {"rel": "canonicalUrl", "href": base + "?rule=$_{imageId}.JPG"},
     ]}}}
 
 
