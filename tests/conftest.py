@@ -13,7 +13,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from kleinanzeigen import server as main  # noqa: E402
 from mcp import Client  # noqa: E402
-from kleinanzeigen import api  # noqa: E402
+from kleinanzeigen import api, seller  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _isolate_seller_state(monkeypatch, tmp_path):
+    seller._UPLOADED_PICTURES.clear()
+    monkeypatch.setenv("KLEINANZEIGEN_TOKEN_FILE", str(tmp_path / "absent-token.json"))
+    yield
+    seller._UPLOADED_PICTURES.clear()
 
 
 @pytest.fixture

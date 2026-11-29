@@ -204,6 +204,16 @@ async def require_account() -> Account:
     raise ToolError(AUTH_HELP)
 
 
+async def optional_account() -> Optional[Account]:
+    """The configured account when signed in, or ``None`` when no login is
+    configured. Lets routes that also accept the app credential alone (such as
+    picture upload) match the mobile app's headers when an account exists."""
+    try:
+        return await require_account()
+    except ToolError:
+        return None
+
+
 async def refresh_login(refresh_token: str, previous: Optional[dict] = None) -> dict:
     """Exchange a refresh token at Auth0. One attempt: the refresh token rotates
     and a retry could race that rotation."""

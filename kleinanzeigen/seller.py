@@ -31,6 +31,22 @@ MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_MESSAGE_CHARS = 4000
 PICTURE_HOST = "img.kleinanzeigen.de"
 
+# Link relations a live Kleinanzeigen ad carries inside each <pic:picture>.
+# Verified against live GET /api/ads/{id}.xml, GET /api/ads/{id}.json, and
+# GET /api/users/{id}/ads/{adId}.json. Sending only rel="XXL" is accepted with
+# 2xx but silently drops the picture.
+_PICTURE_RULES = (
+    ("thumbnail", "$_0"),
+    ("teaser", "$_2"),
+    ("large", "$_1"),
+    ("extraLarge", "$_59"),
+    ("XXL", "$_57"),
+    ("canonicalUrl", "$_{imageId}"),
+)
+_PICTURE_RULE_QUERY = re.compile(r"^rule=\$_(\d+|\{imageId\})\.([A-Za-z0-9]+)$")
+_UPLOADED_PICTURES: dict[str, list[tuple[str, str]]] = {}
+_MAX_CACHED_PICTURES = 200
+
 # Projection the app asks for on ad lists. Search works without it; the account
 # list was not called live, so this asks for the same fields the summaries read.
 OWNED_FIELDS = (
@@ -233,6 +249,14 @@ def _choice(name: str, value, allowed: list, default: Optional[str]) -> Optional
     return chosen
 
 
+def _is_picture_url(url: str) -> bool:
+    try:
+        parts = urlsplit(str(url))
+    except ValueError:
+        return False
+    return parts.scheme == "https" and parts.hostname == PICTURE_HOST
+
+
 def _picture_urls(urls) -> list:
     if not urls:
         return []
@@ -240,17 +264,67 @@ def _picture_urls(urls) -> list:
         raise ToolError(f"At most {MAX_IMAGES} pictures (got {len(urls)}).")
     checked = []
     for url in urls:
-        try:
-            parts = urlsplit(str(url))
-        except ValueError:
-            parts = None
-        if parts is None or parts.scheme != "https" or parts.hostname != PICTURE_HOST:
+        if not _is_picture_url(str(url)):
             raise ToolError(
                 "picture_urls must be https links on img.kleinanzeigen.de, "
                 "the URLs upload_images returns."
             )
         checked.append(str(url))
     return checked
+
+
+def _picture_base(url: str) -> str:
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}{parts.path}"
+
+
+def _remember_picture_links(links: list[tuple[str, str]]) -> None:
+    """Keep the exact (rel, href) set returned by /api/pictures.json in memory
+    so create_listing and update_listing can echo it back verbatim."""
+    stored = list(links)
+    for _, href in stored:
+        for key in (href, _picture_base(href)):
+            _UPLOADED_PICTURES.pop(key, None)
+            _UPLOADED_PICTURES[key] = stored
+    while len(_UPLOADED_PICTURES) > _MAX_CACHED_PICTURES:
+        _UPLOADED_PICTURES.pop(next(iter(_UPLOADED_PICTURES)))
+
+
+def _resolve_picture_links(url: str) -> list[tuple[str, str]]:
+    """The ``(rel, href)`` links to put inside one ``<pic:picture>``.
+
+    Uses the exact links ``/api/pictures.json`` returned when this process
+    uploaded the photo. For an uncached ``img.kleinanzeigen.de`` CDN URL
+    (after a restart, or from another ad), expands it to the six relations live
+    ads carry instead of sending ``rel="XXL"`` alone.
+    """
+    cached = _UPLOADED_PICTURES.get(url) or _UPLOADED_PICTURES.get(_picture_base(url))
+    if cached:
+        return list(cached)
+    parts = urlsplit(url)
+    base = f"{parts.scheme}://{parts.netloc}{parts.path}"
+    match = _PICTURE_RULE_QUERY.fullmatch(parts.query)
+    if match:
+        ext = match.group(2)
+        return [(rel, f"{base}?rule={rule}.{ext}") for rel, rule in _PICTURE_RULES]
+    if "/prod-ads/images/" in parts.path:
+        return [(rel, f"{base}?rule={rule}.JPG") for rel, rule in _PICTURE_RULES]
+    return [(rel, url) for rel, _ in _PICTURE_RULES]
+
+
+def _extract_picture_links(raw_links) -> list[tuple[str, str]]:
+    links = []
+    for link in _as_list(raw_links):
+        href = link.get("href")
+        rel = link.get("rel")
+        if isinstance(href, dict):
+            href = api.unwrap(href)
+        if isinstance(rel, dict):
+            rel = api.unwrap(rel)
+        if isinstance(href, str) and href:
+            rel_text = str(rel) if rel else "XXL"
+            links.append((rel_text, href))
+    return links
 
 
 def _shipping_hint() -> str:
@@ -460,8 +534,9 @@ def build_ad_xml(fields: dict) -> str:
     write=unsupported, and the location id carries the place.
 
     ``pictures`` (each a list of ``(rel, href)`` links, as read from an ad)
-    wins over ``picture_urls`` (new uploads, sent as one XXL link each). An
-    attribute value may be a list, for an ad that already holds several.
+    wins over ``picture_urls`` (resolved to full link sets from the upload
+    cache or CDN rules). An attribute value may be a list, for an ad that
+    already holds several.
 
     ``shipping_options`` is sent when it is a list; an empty list is pickup
     only. ``buy_now`` (read from an ad, never set on create) is sent back as
@@ -493,7 +568,7 @@ def build_ad_xml(fields: dict) -> str:
         parts.append("<ad:price>" + "".join(price) + "</ad:price>")
     links = fields.get("pictures")
     if links is None:
-        links = [[("XXL", url)] for url in fields.get("picture_urls") or []]
+        links = [_resolve_picture_links(url) for url in fields.get("picture_urls") or []]
     pictures = "".join(
         "<pic:picture>"
         + "".join(f"<pic:link rel={quoteattr(rel)} href={quoteattr(href)}/>" for rel, href in picture)
@@ -583,8 +658,7 @@ def ad_fields(ad: dict, email: Optional[str]) -> dict:
         poster_type = _scalar(ad, "seller-account-type")
     pictures = []
     for picture in _as_list((ad.get("pictures") or {}).get("picture")):
-        links = [(str(link.get("rel") or "XXL"), str(link["href"]))
-                 for link in _as_list(picture.get("link")) if link.get("href")]
+        links = _extract_picture_links(picture.get("link"))
         if links:
             pictures.append(links)
     shipping_options, shipping_readable = _shipping_of(ad)
@@ -624,7 +698,7 @@ def merge_update(current: dict, changes: dict) -> dict:
         merged["price_type"] = changes["price_type"]
         merged["price"] = changes["price"]
     if "picture_urls" in changes:
-        merged["pictures"] = [[("XXL", url)] for url in changes["picture_urls"]]
+        merged["pictures"] = [_resolve_picture_links(url) for url in changes["picture_urls"]]
     if "attributes" in changes:
         merged["attributes"] = {**current["attributes"], **changes["attributes"]}
     if "shipping_options" in changes:
@@ -635,7 +709,8 @@ def merge_update(current: dict, changes: dict) -> dict:
 
 def _best_link(links: list) -> str:
     by_rel = dict(links)
-    return by_rel.get("XXL") or by_rel.get("extraLarge") or by_rel.get("large") or links[0][1]
+    return (by_rel.get("XXL") or by_rel.get("extraLarge") or by_rel.get("large")
+            or by_rel.get("canonicalUrl") or links[0][1])
 
 
 def _one(values):
@@ -731,22 +806,66 @@ def _category_of(ad: dict) -> int:
     return int(category_id)
 
 
+def _response_ad(response: httpx.Response) -> dict:
+    if not response.content:
+        return {}
+    try:
+        payload = response.json()
+    except (ValueError, UnicodeError):
+        return {}
+    return api.collection(payload, "ad") if isinstance(payload, dict) else {}
+
+
 def _created_id(response: httpx.Response) -> Optional[str]:
     location = response.headers.get("location") or ""
     tail = location.rstrip("/").split("/")[-1].split(".")[0]
     if tail.isdigit():
         return tail
-    if not response.content:
-        return None
-    try:
-        payload = response.json()
-    except ValueError:
-        return None
-    ad = api.collection(payload, "ad") if isinstance(payload, dict) else {}
+    ad = _response_ad(response)
     ad_id = ad.get("id")
     if isinstance(ad_id, dict):
         ad_id = api.unwrap(ad_id)
     return str(ad_id) if str(ad_id or "").isdigit() else None
+
+
+def _picture_count(ad: dict) -> Optional[int]:
+    if not ad or "pictures" not in ad:
+        return None
+    pictures = ad.get("pictures")
+    if pictures is None:
+        return 0
+    if not isinstance(pictures, dict):
+        return None
+    return len(_as_list(pictures.get("picture")))
+
+
+async def _verify_pictures(user, ad_id: Optional[str], response: httpx.Response,
+                           expected: int) -> tuple[Optional[int], Optional[str]]:
+    """Confirm how many pictures Kleinanzeigen actually attached, rather than
+    inferring attachment from HTTP 2xx alone."""
+    count = _picture_count(_response_ad(response))
+    if ad_id and (count is None or count != expected):
+        try:
+            read_back = _picture_count(await _owned_ad(user, ad_id))
+            count = 0 if read_back is None else read_back
+        except httpx.HTTPError:
+            pass
+    if count is None:
+        return None, (
+            "Kleinanzeigen accepted the request, but picture attachment could not be "
+            "verified on read-back."
+        )
+    if expected > 0 and count < expected:
+        return count, (
+            f"Kleinanzeigen accepted the request, but read-back shows {count} of "
+            f"{expected} picture(s) attached."
+        )
+    if expected == 0 and count > 0:
+        return count, (
+            f"Kleinanzeigen accepted the request, but read-back still shows {count} "
+            "picture(s) attached."
+        )
+    return count, None
 
 
 def _page(rows: int, offset: int) -> tuple:
@@ -850,8 +969,18 @@ async def create_listing(
     )
     ad_id = _created_id(response)
     result = {"status": "created" if ad_id else "created_unconfirmed", "id": ad_id, "url": summaries.ad_url(ad_id)}
+    warnings = []
     if not ad_id:
-        result["warning"] = "The ad was accepted but no id came back. Check get_my_listings before posting again."
+        warnings.append("The ad was accepted but no id came back. Check get_my_listings before posting again.")
+    if fields["picture_urls"]:
+        image_count, image_warning = await _verify_pictures(
+            user, ad_id, response, len(fields["picture_urls"]))
+        if image_count is not None:
+            result["image_count"] = image_count
+        if image_warning:
+            warnings.append(image_warning)
+    if warnings:
+        result["warning"] = " ".join(warnings)
     if fields["unverified_attributes"]:
         result["unverified_attributes"] = fields["unverified_attributes"]
     if fields["unverified_shipping"]:
@@ -952,12 +1081,19 @@ async def update_listing(
         confirm_token, "update_listing", {"user": user.user_id, "id": target, "changes": changes}, preview)
     if held:
         return held
-    await api.send(
+    response = await api.send(
         "PUT", f"{api.BASE_URL}/users/{user.user_id}/ads/{target}.json",
         content=build_ad_xml(merged).encode("utf-8"),
         content_type="application/xml; charset=utf-8", account=user,
     )
     result = {"status": "updated", "id": target, "fields": sorted(changes)}
+    if "picture_urls" in changes:
+        image_count, image_warning = await _verify_pictures(
+            user, target, response, len(changes["picture_urls"]))
+        if image_count is not None:
+            result["image_count"] = image_count
+        if image_warning:
+            result["warning"] = image_warning
     if unverified:
         result["unverified_attributes"] = unverified
     return result
@@ -1061,22 +1197,23 @@ def _upload_file(path: str) -> tuple:
     return resolved, kind, data
 
 
-def _picture_href(payload: dict) -> str:
+def _picture_links(payload: dict) -> list[tuple[str, str]]:
     picture = api.collection(payload, "picture") if isinstance(payload, dict) else {}
-    links = picture.get("link") or []
-    if isinstance(links, dict):
-        links = [links]
-    by_rel = {link.get("rel"): link.get("href") for link in links if isinstance(link, dict) and link.get("href")}
-    url = by_rel.get("XXL") or by_rel.get("extraLarge") or by_rel.get("large") or next(iter(by_rel.values()), None)
-    if not isinstance(url, str) or not url:
+    links = [
+        (rel, href)
+        for rel, href in _extract_picture_links(picture.get("link"))
+        if _is_picture_url(href)
+    ]
+    if not links:
         raise ToolError("The picture was stored but the response had no image URL. Do not upload it again blindly.")
-    return url
+    return links
 
 
 async def upload_images(paths: list[str], *, confirm_token: Optional[str] = None) -> dict:
-    """Upload JPEG, PNG, GIF or WebP files and return their hosted URLs for
-    ``create_listing``. Needs no user token. ``KA_UPLOAD_ROOTS`` limits which
-    directories may be read.
+    """Upload JPEG, PNG, GIF or WebP files and return their hosted URLs and
+    link variants for ``create_listing`` / ``update_listing``. Uses your
+    account header when signed in; works without one too. ``KA_UPLOAD_ROOTS``
+    limits which directories may be read.
     Call without ``confirm_token`` first for a preview and a token; pass the
     token back with the same arguments only after the user explicitly approves.
 
@@ -1095,14 +1232,22 @@ async def upload_images(paths: list[str], *, confirm_token: Optional[str] = None
     held = confirmation.hold(confirm_token, "upload_images", bound, preview)
     if held:
         return held
+    user = await account.optional_account()
     uploaded = []
     for path, kind, data in files:
         try:
             response = await api.send(
                 "POST", f"{api.BASE_URL}/pictures.json",
                 files={"file": (path.name, data, kind)},
+                account=user,
             )
-            uploaded.append({"name": path.name, "url": _picture_href(response.json())})
+            links = _picture_links(response.json())
+            _remember_picture_links(links)
+            uploaded.append({
+                "name": path.name,
+                "url": _best_link(links),
+                "links": [{"rel": rel, "href": href} for rel, href in links],
+            })
         except httpx.HTTPStatusError as exc:
             message = api.upstream_message(exc.response.status_code, "picture", exc.response.text, full=True)
             if uploaded:
