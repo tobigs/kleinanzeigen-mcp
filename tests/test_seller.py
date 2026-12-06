@@ -69,9 +69,11 @@ async def test_my_listings_use_the_account_header(ka, call, signed_in):
     result = await call("get_my_listings", rows=10)
     assert result["results"][0]["title"] == "Bike"
     assert result["results"][0]["ad_status"] == "ACTIVE"
+    assert result["results"][0]["ships"] is True
     sent = ka.sent("/api/users/42/ads.json")[0]
     assert sent.headers["x-ecg-authorization-user"] == "email=a@b.de,access=tok"
     assert sent.url.params["page"] == "0" and sent.url.params["size"] == "10"
+    assert "shipping-options" in sent.url.params["_in"].split(",")
 
 
 async def test_a_rejected_account_token_is_not_blamed_on_the_app_credential(ka, call, signed_in):

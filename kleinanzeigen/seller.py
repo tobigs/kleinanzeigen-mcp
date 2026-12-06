@@ -54,7 +54,7 @@ _UPLOAD_CACHE_TTL = 1800.0
 OWNED_FIELDS = (
     "id,title,description,price,ad-status,ad-type,pictures,category.id,"
     "ad-address.state,ad-address.zip-code,user-id,seller-account-type,"
-    "start-date-time,attributes,link"
+    "start-date-time,shipping-options,attributes,link"
 )
 
 # Friendly names a model writes, mapped onto the values the posting schema lists.
