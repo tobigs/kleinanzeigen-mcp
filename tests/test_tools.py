@@ -40,6 +40,41 @@ async def test_filters_page_on_until_enough_matches(ka, call):
     assert result["scanned"] == 43
 
 
+async def test_exact_variant_filtering_drops_older_generations_and_non_sapphire(ka, call):
+    ads = [
+        ad(1, "Garmin Fenix 6 Pro Sapphire Titanium", price=200),
+        ad(2, "Garmin Fenix 7 Sapphire Solar", price=359),
+        ad(3, "Garmin Fenix 8 47mm", price=410, description="47mm AMOLED-Ausführung"),
+        ad(4, "Garmin Fenix 8 Sapphire Solar Edition - 47mm", price=570),
+        ad(5, "Garmin Fenix 8 AMOLED Sapphire 51 mm", price=750),
+        ad(6, "Garmin Fenix 8 Pro 47mm AMOLED Sapphire", price=900),
+        ad(7, "Garmin Fenix 8 47 mm Sapphire AMOLED", price=500),
+        ad(8, "Garmin fenix 8 Amoled Saphire 47 mm", price=450),
+        ad(9, "Garmin Fenix 8 47mm Titan", price=625, description="fēnix 8 – 47 mm, AMOLED, Sapphire"),
+    ]
+    ka.on(API, SEARCH, paged(ads))
+    result = await call(
+        "search_kleinanzeigen",
+        query="Garmin Fenix 8 47mm",
+        title_only=True,
+        require=["amoled", "sapphire|saphir|saphire"],
+        exclude=["6", "7", "solar", "pro", "51mm"],
+        rows=10,
+    )
+    assert [r["id"] for r in result["results"]] == ["7", "8", "9"]
+
+
+async def test_search_hit_flags_wanted_ads_only(ka, call):
+    wanted = ad(1, "Suche Garmin Fenix 8", price=400)
+    wanted["ad-type"] = {"value": "WANTED"}
+    offered = ad(2, "Garmin Fenix 8", price=550)
+    offered["ad-type"] = {"value": "OFFERED"}
+    ka.on(API, SEARCH, search([wanted, offered], total=2))
+    result = await call("search_kleinanzeigen", query="Garmin Fenix 8", rows=2)
+    assert result["results"][0]["ad_type"] == "WANTED"
+    assert "ad_type" not in result["results"][1]
+
+
 async def test_filtered_paging_resumes_mid_page_without_losing_matches(ka, call):
     # matches sit at 0, 2, 4, ... of a 30-ad page; two per call must walk them all
     ads = [ad(i, "iPhone 13" if i % 2 == 0 else "iPhone 13 Pro") for i in range(40)]
