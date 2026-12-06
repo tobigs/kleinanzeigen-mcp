@@ -230,23 +230,22 @@ async def search_kleinanzeigen(
     """Search Kleinanzeigen listings. Needs a ``query``, a
     ``category`` or both.
 
-    A bare query matches the whole ad text and drags in accessories, bundles
-    and spare parts, so scope to a category when you can, and use
-    ``attributes`` over extra words.
+    Kleinanzeigen matches descriptions and relaxes long queries, dragging in
+    older generations, other variants and accessories. Scope to a category (and
+    ``attributes``) when you can; for exact models or price comps, put only the
+    model in ``query`` with ``title_only=True`` and ``ad_type="OFFERED"``, put
+    required specs in ``require``, and drop sibling variants in ``exclude``.
 
-    Put the model in ``query`` and every spec in ``require``. Sellers write
-    "128GB", "128 GB" or leave it out of the title, so ``query="iPhone 13",
-    require=["128gb"]`` finds what ``query="iPhone 13 128 GB"`` misses.
-
-    These filters run here, paging on until ``rows`` matches turn up or 250 ads
-    were scanned (``scanned``):
-    - ``title_only``: every query word must be in the title.
-    - ``require``: every term must be in the title or description; a number
-      with its unit matches however it is spelled.
-    - ``exclude``: drop titles carrying any of these words, e.g. ``["pro",
-      "max"]``. A word also hits the tail of a compound ("kabel" in
-      "Ladekabel"), never a prefix ("pro" spares "Prozessor"). Don't exclude
-      ordinary nouns like "akku" or "display", real listings use them too.
+    Client-side filters (page up to 250 ads, reported in ``scanned``):
+    - ``title_only``: every query word must be in the title (``47mm``/``47 mm``
+      match either way).
+    - ``require``: every term must be in title or description; ``a|b`` matches
+      either spelling (e.g. ``"sapphire|saphir"``), and number+unit matches
+      fused or split (``"128gb"``/``"128 GB"``).
+    - ``exclude``: drop titles carrying any term, e.g. ``["pro", "max"]``.
+      Alphabetic words (3+ chars) also hit German compound tails ("kabel" in
+      "Ladekabel"), never prefixes ("pro" spares "Prozessor"). Avoid ordinary
+      nouns like "akku" or "display".
 
     A missing ``price_amount`` is normal: ``price_type`` then says "FREE" (zu
     verschenken) or "PLEASE_CONTACT" (VB); with a price, PLEASE_CONTACT means
@@ -276,9 +275,9 @@ async def search_kleinanzeigen(
     _check_range("price", min_price, max_price)
     rows = _rows(rows, offset)
 
-    wanted = matching.tokens(query) if (title_only and query) else set()
-    required = [matching.term_forms(t) for t in (require or []) if str(t).strip()]
-    excluded = [matching.term_forms(t) for t in (exclude or []) if str(t).strip()]
+    wanted = matching.query_forms(query) if (title_only and query) else []
+    required = [f for t in (require or []) if (f := matching.term_forms(t))]
+    excluded = [f for t in (exclude or []) if (f := matching.term_forms(t))]
     post_filtered = bool(wanted or required or excluded)
 
     params: list[tuple[str, str]] = [
@@ -316,7 +315,7 @@ async def search_kleinanzeigen(
 
     def keep(hit: dict) -> bool:
         tokens = matching.tokens(hit["title"])
-        if wanted and not wanted <= tokens:
+        if wanted and not all(any(form <= tokens for form in forms) for forms in wanted):
             return False
         if any(matching.has_term(tokens, forms) for forms in excluded):
             return False

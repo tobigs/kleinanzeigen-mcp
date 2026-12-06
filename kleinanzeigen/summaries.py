@@ -54,10 +54,12 @@ def _shipping(ad: dict) -> list[str]:
 def summarize_ad_hit(ad: dict) -> dict:
     address = ad.get("ad-address") or {}
     features = (ad.get("features-active") or {}).get("feature-active", [])
+    ad_type = api.unwrap(ad.get("ad-type"))
     return {
         "id": ad.get("id"),
         "title": html.unescape(api.unwrap(ad.get("title")) or ""),
         "description": clean_description(api.unwrap(ad.get("description"))),
+        "ad_type": ad_type if ad_type and ad_type != "OFFERED" else None,
         **_price(ad),
         "location": api.unwrap(address.get("state")),
         "zip_code": api.unwrap(address.get("zip-code")),
