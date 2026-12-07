@@ -293,8 +293,9 @@ Argumenten, und läuft nach 10 Minuten ab. `upload_images` braucht kein Benutzer
 `KA_UPLOAD_ROOTS` begrenzt die Verzeichnisse, aus denen gelesen werden darf.
 
 `update_listing` liest die Anzeige zuerst und schickt sie vollständig zurück,
-Versandoptionen eingeschlossen, nur mit den übergebenen Feldern geändert; die
-Vorschau zeigt alten und neuen Wert.
+Versandoptionen und „Direkt kaufen“ (`buy_now`) eingeschlossen, nur mit den
+übergebenen Feldern geändert; die Vorschau zeigt alten und neuen Wert. `buy_now`
+(`true`/`false`) lässt sich auch beim Einstellen mit `create_listing` setzen.
 
 Versand: Kleinanzeigen lehnt eine Anzeige ab, deren Kategorie „Versand möglich“
 angibt (`<kategorie>.versand` = `ja`) und die keine Versandoption trägt. Gib

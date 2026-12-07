@@ -495,9 +495,17 @@ def _check_attributes(schema: dict, provided: dict, *, partial: bool = False) ->
     return provided, unverified
 
 
+def _buy_now(value) -> Optional[bool]:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    raise ToolError(f"buy_now must be true or false (got {value!r}).")
+
+
 def prepare_listing(schema: dict, *, title, description, category_id, location_id, price,
                     price_type, attributes, picture_urls, ad_type, poster_type, contact_name,
-                    phone, email, shipping=None) -> dict:
+                    phone, email, shipping=None, buy_now=None) -> dict:
     """Validate one new ad against ``schema`` and return the normalized fields."""
     if schema["email_required"] and not email:
         raise ToolError("This category requires an account email. Set KLEINANZEIGEN_USER_EMAIL.")
@@ -541,6 +549,7 @@ def prepare_listing(schema: dict, *, title, description, category_id, location_i
         "picture_urls": _picture_urls(picture_urls),
         "shipping_options": codes,
         "unverified_shipping": unverified_shipping,
+        "buy_now": _buy_now(buy_now),
         "ad_type": _choice("ad_type", ad_type, schema["ad_types"], "OFFERED"),
         "poster_type": _choice("poster_type", poster_type, schema["poster_types"], "PRIVATE"),
         "contact_name": _line("contact_name", contact_name, required=False),
@@ -568,8 +577,8 @@ def build_ad_xml(fields: dict) -> str:
     already holds several.
 
     ``shipping_options`` is sent when it is a list; an empty list is pickup
-    only. ``buy_now`` (read from an ad, never set on create) is sent back as
-    it was."""
+    only. ``buy_now`` ("Direkt kaufen") is sent when set to ``True`` or
+    ``False`` (explicitly passed or read back from an ad)."""
     parts = []
     if fields.get("title"):
         parts.append(f"<ad:title>{escape(fields['title'])}</ad:title>")
@@ -672,9 +681,16 @@ def _shipping_of(ad: dict) -> tuple:
 
 def _buy_now_of(ad: dict) -> Optional[bool]:
     node = ad.get("buy-now")
-    if not isinstance(node, dict) or node.get("selected") is None:
+    if not isinstance(node, dict):
         return None
-    return str(node["selected"]).lower() == "true"
+    selected = node.get("selected")
+    if isinstance(selected, dict):
+        selected = api.unwrap(selected)
+    if selected is None:
+        return None
+    if isinstance(selected, bool):
+        return selected
+    return str(selected).strip().lower() == "true"
 
 
 def ad_fields(ad: dict, email: Optional[str]) -> dict:
@@ -733,6 +749,8 @@ def merge_update(current: dict, changes: dict) -> dict:
     if "shipping_options" in changes:
         merged["shipping_options"] = changes["shipping_options"]
         merged["shipping_unreadable"] = False
+    if "buy_now" in changes:
+        merged["buy_now"] = changes["buy_now"]
     return merged
 
 
@@ -768,6 +786,8 @@ def update_diff(current: dict, changes: dict) -> dict:
     if "shipping_options" in changes:
         diff["shipping"] = {"old": _shipping_view(current["shipping_options"]),
                             "new": _shipping_view(changes["shipping_options"])}
+    if "buy_now" in changes:
+        diff["buy_now"] = {"old": current.get("buy_now"), "new": changes["buy_now"]}
     return diff
 
 
@@ -957,6 +977,7 @@ async def create_listing(
     contact_name: Optional[str] = None,
     phone: Optional[str] = None,
     shipping: Optional[list[str]] = None,
+    buy_now: Optional[bool] = None,
     confirm_token: Optional[str] = None,
 ) -> dict:
     """Publish one ad. Required fields are whatever that category's posting
@@ -973,6 +994,7 @@ async def create_listing(
             DHL_002 (5), DHL_003 (10), DHL_005 (20), DHL_004 (31.5),
             HERMES_001 (Päckchen), HERMES_002/003/004 (S/M/L). Needed when the
             category has a Versand attribute, which it sets.
+        buy_now: Enable/disable "Direkt kaufen".
     """
     user = await account.require_account()
     category_id = categories.resolve(category)
@@ -982,11 +1004,13 @@ async def create_listing(
         location_id=location_id, price=price, price_type=price_type,
         attributes=attributes, picture_urls=picture_urls, ad_type=ad_type,
         poster_type=poster_type, contact_name=contact_name, phone=phone, email=user.email,
-        shipping=shipping,
+        shipping=shipping, buy_now=buy_now,
     )
     preview = {key: fields[key] for key in (
         "title", "category_id", "location_id", "price_type", "price", "attributes", "picture_urls")}
     preview["shipping"] = _shipping_view(fields["shipping_options"])
+    if fields["buy_now"] is not None:
+        preview["buy_now"] = fields["buy_now"]
     if fields["unverified_attributes"]:
         preview["unverified_attributes"] = fields["unverified_attributes"]
     if fields["unverified_shipping"]:
@@ -1030,13 +1054,13 @@ async def update_listing(
     attributes: Optional[dict[str, str]] = None,
     picture_urls: Optional[list[str]] = None,
     shipping: Optional[list[str]] = None,
+    buy_now: Optional[bool] = None,
     confirm_token: Optional[str] = None,
 ) -> dict:
-    """Change one of your ads. The ad is read and sent back whole with only
-    the fields you pass changed; category, location, contact, pictures,
-    shipping options and other attributes stay. ``picture_urls`` replaces all
-    pictures; ``shipping`` (as in ``create_listing``) replaces the shipping
-    options. The preview shows old and new values.
+    """Change one of your ads. Omitted fields (category, location, contact,
+    pictures, shipping, buy_now, attributes) are kept. ``picture_urls``
+    replaces all pictures; ``shipping`` and ``buy_now`` (as in
+    ``create_listing``) replace theirs. Preview shows old and new values.
     Call without ``confirm_token`` first for a preview and a token; pass the
     token back with the same arguments only after the user explicitly approves.
 
@@ -1052,12 +1076,14 @@ async def update_listing(
         changes["description"] = _description(description, required=True)
     if picture_urls is not None:
         changes["picture_urls"] = _picture_urls(picture_urls)
+    if buy_now is not None:
+        changes["buy_now"] = _buy_now(buy_now)
     if (price is None) != (price_type is None):
         raise ToolError("Pass price and price_type together.")
     codes, unverified_shipping = _shipping(shipping)
     if price is None and attributes is None and codes is None and not changes:
         raise ToolError(
-            "Pass at least one of title, description, price, attributes, picture_urls, shipping.")
+            "Pass at least one of title, description, price, attributes, picture_urls, shipping, buy_now.")
     # The PUT replaces the whole ad, so it is built from the ad as it is now.
     ad = await _owned_ad(user, target)
     current = ad_fields(ad, user.email)
@@ -1103,7 +1129,9 @@ async def update_listing(
         "keeps_omitted_fields": "read from the ad and sent back unchanged",
         "shipping": _shipping_view(merged["shipping_options"]),
     }
-    if merged["buy_now"]:
+    if "buy_now" in changes:
+        preview["buy_now"] = merged["buy_now"]
+    elif merged["buy_now"]:
         preview["buy_now"] = "kept (Direkt kaufen)"
     if unverified:
         preview["unverified_attributes"] = unverified

@@ -604,6 +604,29 @@ async def test_create_previews_and_posts_the_shipping_options(ka, call, signed_i
     assert "buy-now" not in body
 
 
+@pytest.mark.parametrize("buy_now, expected", [(True, "true"), (False, "false")])
+async def test_create_previews_and_posts_buy_now(ka, call, signed_in, buy_now, expected):
+    ka.on(API, "/api/ads/metadata/225.json", PC)
+    ka.on(API, "/api/users/42/ads.json", httpx.Response(
+        201, headers={"Location": "https://api.kleinanzeigen.de/api/users/42/ads/99.json"}))
+    args = _listing(buy_now=buy_now)
+    preview = await call("create_listing", **args)
+    assert preview["buy_now"] is buy_now
+    await call("create_listing", confirm_token=preview["confirm_token"], **args)
+    body = [request for request in ka.requests if request.method == "POST"][-1].content.decode()
+    assert f'<payment:buy-now selected="{expected}"/>' in body
+
+
+async def test_an_update_toggles_buy_now(full_ad, call):
+    preview = await call("update_listing", ad_id=7, buy_now=False)
+    assert preview["changes"] == {"buy_now": {"old": True, "new": False}}
+    assert preview["buy_now"] is False
+    await approved(call, "update_listing", ad_id=7, buy_now=False)
+    body = _put_body(full_ad)
+    _kept(body)
+    assert '<payment:buy-now selected="false"/>' in body
+
+
 async def test_a_rejected_create_shows_the_whole_server_answer(ka, call, signed_in):
     ka.on(API, "/api/ads/metadata/225.json", PC)
     error = {"{http://www.ebayclassifiedsgroup.com/schema/types/v1}api-base-error": {"value": {

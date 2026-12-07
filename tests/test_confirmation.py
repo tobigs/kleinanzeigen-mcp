@@ -149,6 +149,12 @@ async def test_a_token_is_bound_to_its_action_and_arguments(ka, call, account_ap
     with pytest.raises(ToolFailed, match="does not match"):
         await call("update_listing", ad_id=7, shipping=["DHL_002"], confirm_token=ships)
 
+    with pytest.raises(ToolFailed, match="does not match"):
+        await call("create_listing", confirm_token=create, **{**LISTING, "buy_now": True})
+    buy_now_tok = (await call("update_listing", ad_id=7, buy_now=True))["confirm_token"]
+    with pytest.raises(ToolFailed, match="does not match"):
+        await call("update_listing", ad_id=7, buy_now=False, confirm_token=buy_now_tok)
+
     reply = (await call("send_message", text="Ja", conversation_id="c1"))["confirm_token"]
     with pytest.raises(ToolFailed, match="does not match"):
         await call("send_message", text="Nein", conversation_id="c1", confirm_token=reply)

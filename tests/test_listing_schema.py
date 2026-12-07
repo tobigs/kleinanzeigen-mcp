@@ -182,6 +182,35 @@ def test_an_update_body_keeps_shipping_and_buy_now_and_skips_what_it_could_not_r
     assert "shipping-options" not in unread and "buy-now" not in unread
 
 
+def test_buy_now_is_sent_when_set_and_rejected_when_non_bool():
+    omitted = fields(PC)
+    assert omitted["buy_now"] is None
+    assert "buy-now" not in seller.build_ad_xml(omitted)
+
+    enabled = fields(PC, buy_now=True)
+    assert enabled["buy_now"] is True
+    assert '<payment:buy-now selected="true"/>' in seller.build_ad_xml(enabled)
+
+    disabled = fields(PC, buy_now=False)
+    assert disabled["buy_now"] is False
+    assert '<payment:buy-now selected="false"/>' in seller.build_ad_xml(disabled)
+
+    with pytest.raises(ToolError, match="buy_now must be true or false"):
+        fields(PC, buy_now="yes")
+
+
+def test_buy_now_unwraps_jaxb_and_merges_on_update():
+    assert seller._buy_now_of({"buy-now": {"selected": {"value": "true"}}}) is True
+    assert seller._buy_now_of({"buy-now": {"selected": False}}) is False
+    assert seller._buy_now_of({}) is None
+    current = {"title": "Alt", "category_id": "225", "location_id": "3331", "attributes": {},
+               "pictures": [], "buy_now": True}
+    merged = seller.merge_update(current, {"buy_now": False})
+    assert merged["buy_now"] is False
+    assert '<payment:buy-now selected="false"/>' in seller.build_ad_xml(merged)
+    assert seller.update_diff(current, {"buy_now": False}) == {"buy_now": {"old": True, "new": False}}
+
+
 @pytest.mark.parametrize("node, expected", [
     (None, (None, True)),
     ({}, ([], True)),

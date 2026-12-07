@@ -284,8 +284,8 @@ directories it may read.
 | Tool | What it does |
 |---|---|
 | `get_my_listings` | Your ads, paused ones included |
-| `create_listing` | Publish one ad. Required fields come from that category's posting schema. `shipping` is `["PICKUP"]` or one or more carrier codes |
-| `update_listing` | Change the fields you pass. The ad is read first and sent back whole, shipping options included, so everything else stays. The preview shows old and new values |
+| `create_listing` | Publish one ad. Required fields come from that category's posting schema. `shipping` is `["PICKUP"]` or one or more carrier codes; optional `buy_now` enables/disables "Direkt kaufen" |
+| `update_listing` | Change the fields you pass (including `shipping` and `buy_now`). The ad is read first and sent back whole, shipping options and buy-now included, so everything else stays. The preview shows old and new values |
 | `pause_listing` / `activate_listing` | Take an ad offline, or put it back |
 | `delete_listing` | Permanent delete |
 | `upload_images` | Upload JPEG, PNG, GIF or WebP and return hosted URLs |
