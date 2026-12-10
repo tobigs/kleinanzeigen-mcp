@@ -113,10 +113,11 @@ connector**. Anyone who finds the URL can use the server too, though, so put
 authentication in front of it.
 
 Search and lookup tools are marked read-only, so clients that honour that hint
-won't ask before each of those calls. Account tools that change an ad or send
-a message are not read-only. They also do nothing on the first call: it
-returns a preview and a `confirm_token`, and only the same call with that token
-writes. In Claude Desktop you can open **Settings > Connectors >
+won't ask before each of those calls. Account tools that change an ad, upload
+photos or send a message are not read-only. By default
+(`KLEINANZEIGEN_CONFIRMATION_MODE=approval_required`), they do nothing on the
+first call: it returns a preview and a `confirm_token`, and only the same call
+with that token writes. In Claude Desktop you can open **Settings > Connectors >
 kleinanzeigen** and set the tools' dropdown on the right to **Always allow**
 for the read-only tools; leave the account tools on ask.
 
@@ -270,13 +271,38 @@ without a browser can instead set `KLEINANZEIGEN_ACCESS_TOKEN`,
 `KLEINANZEIGEN_USER_EMAIL` and `KLEINANZEIGEN_USER_ID`. The same variables
 override the file.
 
-Account tools act only on that account. A write called without
-`confirm_token` returns a preview and a `confirm_token` and does not call the
-mutating endpoint. The AI is told to show you the preview and to call again
-with the same arguments and that token only after you approve. Only then does
-the tool publish, change, pause, activate, delete, upload or send. A token works
-once, only for that exact action and those arguments, and expires after 10
-minutes.
+Account tools act only on that account. Write confirmation behavior (covering
+`create_listing`, `update_listing`, `pause_listing`, `activate_listing`,
+`delete_listing`, `upload_images`, and `send_message`) is controlled explicitly
+at server startup by `KLEINANZEIGEN_CONFIRMATION_MODE` (or the CLI flag
+`--confirmation-mode`, which overrides the environment variable):
+
+| Value | Behavior |
+|---|---|
+| `approval_required` *(default)* | A write called without `confirm_token` returns a preview and a one-use `confirm_token` (expires after 10 minutes, bound to the exact action and normalized arguments) without calling the mutating endpoint. The write runs only when the same tool is called again with the same arguments and that token after explicit user approval. |
+| `approval_not_required` | Authorized write tools execute directly without a preview or `confirm_token` (`confirm_token` is omitted from write tool schemas). Authentication, `KA_UPLOAD_ROOTS`, schema validation, shipping guards, and read-only tools are unchanged. |
+
+When the option is missing, blank, or invalid, the server logs a warning (for
+invalid values) and falls back to the safe default `approval_required`. The
+active mode is reflected in the server instructions and exposed write tool
+descriptions/schemas.
+
+#### Changing confirmation mode (restart required)
+
+Confirmation mode is read at startup and is not switched mid-session. After
+updating your configuration, restart the server or MCP host so clients reload
+the updated tool schemas and instructions:
+
+- **JSON-config MCP clients (Claude Desktop, Cursor, Codex, VS Code, OpenClaw):**
+  add `"KLEINANZEIGEN_CONFIRMATION_MODE": "approval_not_required"` (or
+  `"approval_required"`) under the server's `"env"` block (or pass
+  `"--confirmation-mode", "approval_not_required"` in `"args"`), then restart
+  the client or gateway service (for example,
+  `systemctl --user restart openclaw-gateway.service` on OpenClaw).
+- **Standalone HTTP server:** stop the running `kleinanzeigen-mcp` / `python
+  main.py` process and start it again with the updated environment variable or
+  `--confirmation-mode` flag.
+
 `upload_images` needs no user token; it uses the app credential the search
 already uses. `KA_UPLOAD_ROOTS` (a `pathsep`-separated list) limits which
 directories it may read.

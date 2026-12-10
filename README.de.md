@@ -116,8 +116,9 @@ Authentifizierung davor.
 
 Suche und Nachschlagen sind als rein lesend markiert. Clients, die das
 beachten, fragen deshalb nicht vor jedem dieser Aufrufe nach. Konto-Tools, die
-eine Anzeige ändern oder eine Nachricht senden, sind nicht rein lesend. Sie
-tun außerdem beim ersten Aufruf nichts: der liefert eine Vorschau und ein
+eine Anzeige ändern, Fotos hochladen oder eine Nachricht senden, sind nicht rein
+lesend. Standardmäßig (`KLEINANZEIGEN_CONFIRMATION_MODE=approval_required`) tun
+sie beim ersten Aufruf nichts: der liefert eine Vorschau und ein
 `confirm_token`, und erst derselbe Aufruf mit diesem Token schreibt. In Claude
 Desktop kannst du unter **Settings > Connectors > kleinanzeigen** das Dropdown
 der lesenden Tools auf **Always allow** stellen und die Konto-Tools auf
@@ -283,13 +284,26 @@ Das Token liegt in `~/.kleinanzeigen-mcp/token.json` (Modus 0600). Ohne Browser
 setzen `KLEINANZEIGEN_ACCESS_TOKEN`, `KLEINANZEIGEN_USER_EMAIL` und
 `KLEINANZEIGEN_USER_ID`. Dieselben Variablen gehen der Datei vor.
 
-Die Konto-Tools gelten nur für dieses Konto. Ein schreibendes Tool liefert
-ohne `confirm_token` eine Vorschau und ein `confirm_token` und ruft den
-schreibenden Endpunkt nicht auf. Die KI soll dir die Vorschau zeigen und erst
-nach deiner Zustimmung denselben Aufruf mit diesem Token wiederholen. Erst dann
-veröffentlicht, ändert, pausiert, aktiviert, löscht, lädt hoch oder sendet das
-Tool. Ein Token gilt einmal, nur für genau diese Aktion mit genau diesen
-Argumenten, und läuft nach 10 Minuten ab. `upload_images` braucht kein Benutzer-Token.
+Die Konto-Tools gelten nur für dieses Konto. Das Bestätigungsverhalten für alle
+Schreib-Tools (`create_listing`, `update_listing`, `pause_listing`,
+`activate_listing`, `delete_listing`, `upload_images` und `send_message`) wird
+beim Serverstart explizit über `KLEINANZEIGEN_CONFIRMATION_MODE` (oder den
+CLI-Schalter `--confirmation-mode`, der die Umgebungsvariable überschreibt)
+konfiguriert:
+
+| Wert | Verhalten |
+|---|---|
+| `approval_required` *(Standard)* | Ein schreibendes Tool liefert ohne `confirm_token` eine Vorschau und ein einmaliges `confirm_token` (10 Minuten gültig, an Aktion und Argumente gebunden) und ruft den schreibenden Endpunkt nicht auf. Erst derselbe Aufruf mit diesem Token nach ausdrücklicher Zustimmung schreibt. |
+| `approval_not_required` | Autorisierte Schreib-Tools führen direkt ohne Vorschau und ohne `confirm_token` aus (`confirm_token` entfällt im Tool-Schema). Authentifizierung, `KA_UPLOAD_ROOTS`, Schemaprüfung, Versandregeln und rein lesende Tools bleiben unverändert. |
+
+Fehlt die Option oder ist sie ungültig, protokolliert der Server bei ungültigen
+Werten eine Warnung und fällt sicher auf `approval_required` zurück. Nach einer
+Änderung muss der MCP-Server bzw. Host (z. B. Claude Desktop, der HTTP-Prozess
+oder `systemctl --user restart openclaw-gateway.service` bei OpenClaw) neu
+gestartet werden, damit Clients die aktualisierten Tool-Schemas und
+Server-Anweisungen laden.
+
+`upload_images` braucht kein Benutzer-Token.
 `KA_UPLOAD_ROOTS` begrenzt die Verzeichnisse, aus denen gelesen werden darf.
 
 `update_listing` liest die Anzeige zuerst und schickt sie vollständig zurück,

@@ -132,20 +132,36 @@ error page does not fill the model's context.
 
 ## Read and write
 
-`get_my_listings` and `get_messages` are read-only. Every other account tool,
-called without `confirm_token`, returns `status: "confirmation_required"`, the
-preview and a `confirm_token`, and does not call the mutating endpoint. The
-write runs only when the same tool is called again with the same arguments and
-that token. The token is an HMAC over the action and its normalized arguments,
-keyed by a random secret that lives only in this server process; it expires
-after 10 minutes and works once. A token for one action, ad, text or file set
-is rejected for any other, and `upload_images` binds the file contents, so a
-file changed after the preview is refused. The model is told to pass the token
-only after the user explicitly approved that exact preview. The token cannot
-prove that a person read it, so leave the account tools on "ask" in your
-client. Delete, pause and activate read the ad first so the preview names it.
-Create, and an update of price or attributes, read the posting schema first so an invalid attribute fails
-before any token is issued.
+`get_my_listings` and `get_messages` are read-only and unaffected by
+confirmation mode. Write confirmation for all seven mutating tools
+(`create_listing`, `update_listing`, `pause_listing`, `activate_listing`,
+`delete_listing`, `upload_images`, `send_message`) is configured explicitly via
+`KLEINANZEIGEN_CONFIRMATION_MODE` (or `--confirmation-mode`, which overrides the
+environment variable):
+
+- `approval_required` (default, and fallback when missing or invalid): Every
+  write tool called without `confirm_token` returns
+  `status: "confirmation_required"`, the preview and a `confirm_token`, and does
+  not call the mutating endpoint. The write runs only when the same tool is
+  called again with the same arguments and that token. The token is an HMAC over
+  the action and its normalized arguments, keyed by a random secret that lives
+  only in this server process; it expires after 10 minutes and works once. A
+  token for one action, ad, text or file set is rejected for any other, and
+  `upload_images` binds the file contents, so a file changed after the preview
+  is refused. The model is told to pass the token only after the user explicitly
+  approved that exact preview. The token cannot prove that a person read it, so
+  leave the account tools on "ask" in your client.
+- `approval_not_required`: Authorized write tools execute directly without a
+  preview or `confirm_token`, and `confirm_token` is removed from their exposed
+  tool schemas. Authentication, `KA_UPLOAD_ROOTS`, posting-schema validation,
+  shipping guards, and non-retry rules are unchanged.
+
+Delete, pause and activate read the ad first (verifying ownership and, in
+`approval_required` mode, naming it in the preview). Create, and an update of
+price or attributes, read the posting schema first so an invalid attribute fails
+before any token is issued or any write is sent. Restart the MCP server (or MCP
+host/gateway) after changing `KLEINANZEIGEN_CONFIRMATION_MODE` or
+`--confirmation-mode`.
 
 POST and DELETE are not retried. A retry can publish a second ad, send a
 second message, or store a second picture. When a create, a message or a delete
@@ -182,3 +198,6 @@ can get the account limited. Keep the volume personal. The refresh token in
 `KLEINANZEIGEN_ACCESS_TOKEN`, `KLEINANZEIGEN_USER_EMAIL`, `KLEINANZEIGEN_USER_ID`
 and `KLEINANZEIGEN_REFRESH_TOKEN` override that file.
 `KA_UPLOAD_ROOTS` limits which directories `upload_images` may read.
+`KLEINANZEIGEN_CONFIRMATION_MODE` (or `--confirmation-mode`) sets the write
+confirmation mode (`approval_required` by default, or `approval_not_required`);
+restart the server after changing it.

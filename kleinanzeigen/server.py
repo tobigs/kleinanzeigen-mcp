@@ -1,10 +1,12 @@
 import argparse
 import asyncio
+import copy
 import functools
 import html
 import inspect
 import json
 import logging
+import os
 from typing import Literal, Optional, Union
 
 import httpx
@@ -14,7 +16,7 @@ from mcp.server.mcpserver import Image
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-from kleinanzeigen import api, categories, matching, seller, summaries
+from kleinanzeigen import api, categories, confirmation, matching, seller, summaries
 
 HOST = "127.0.0.1"
 # geizhals-mcp serves on 8000 and willhaben-mcp on 8010, so all three can run
@@ -29,7 +31,7 @@ FILTER_MAX_SCAN = 250
 
 # Sent once when a client connects, so what every tool shares is said here
 # instead of in each tool's description, which the model reads on every turn.
-INSTRUCTIONS = """\
+_INSTRUCTIONS_HEAD = """\
 Kleinanzeigen.de, Germany's classifieds site. Prices are in EUR.
 
 Which tool to use:
@@ -48,21 +50,45 @@ whether anything is left. total is capped at 10000 by Kleinanzeigen.
 Your account (set KLEINANZEIGEN_ACCESS_TOKEN and KLEINANZEIGEN_USER_EMAIL, or run \
 python -m kleinanzeigen.login). Reads: get_my_listings, get_messages. \
 Writes: create_listing, update_listing, pause_listing, activate_listing, \
-delete_listing (permanent), upload_images, send_message. Call a write without \
-confirm_token first; that changes nothing and returns a preview and a \
-confirm_token. Show the preview to the user. Pass the token back, with the same \
-arguments, only after the user explicitly approves this exact action; never \
-on your own. A token works once and expires after 10 minutes. Do not bypass a \
+delete_listing (permanent), upload_images, send_message. """
+
+_INSTRUCTIONS_MODE = {
+    confirmation.APPROVAL_REQUIRED: (
+        "Write confirmation mode: approval_required. Call a write without "
+        "confirm_token first; that changes nothing and returns a preview and a "
+        "confirm_token. Show the preview to the user. Pass the token back, with "
+        "the same arguments, only after the user explicitly approves this exact "
+        "action; never on your own. A token works once and expires after 10 minutes."
+    ),
+    confirmation.APPROVAL_NOT_REQUIRED: (
+        "Write confirmation mode: approval_not_required. Authorized writes "
+        "execute immediately without a preview or confirm_token."
+    ),
+}
+
+_INSTRUCTIONS_TAIL = """ Do not bypass a \
 login page or a CAPTCHA; this server never does.
 
 Fields without a value are left out of results. Every hit and ad has a url: \
 whenever you name an ad to the user, give its link.
 """
 
+
+def build_instructions(mode: str) -> str:
+    """Server instructions reflecting the active write confirmation mode."""
+    return _INSTRUCTIONS_HEAD + _INSTRUCTIONS_MODE[mode] + _INSTRUCTIONS_TAIL
+
+
+INSTRUCTIONS = build_instructions(confirmation.APPROVAL_REQUIRED)
+
 # The tool list only changes with a new release, so clients on the 2026-07-28
 # protocol may keep it for a day instead of asking again on every connect.
 mcp = MCPServer("kleinanzeigen-mcp", instructions=INSTRUCTIONS,
                 cache_hints={"tools/list": CacheHint(ttl_ms=24 * 60 * 60 * 1000, scope="public")})
+
+# Base descriptions and schemas for write tools, updated whenever the
+# confirmation mode is configured.
+_WRITE_TOOL_BASES: dict[str, tuple[str, dict]] = {}
 
 
 logger = logging.getLogger(__name__)
@@ -117,14 +143,69 @@ def _slim_schema(node):
     return node
 
 
+def _format_write_description(name: str, base_doc: str, mode: str) -> str:
+    """Insert the active confirmation mode explanation into a write tool's
+    docstring while preserving dedented formatting."""
+    if mode == confirmation.APPROVAL_REQUIRED:
+        prefix = "Preview shows old and new values. " if name == "update_listing" else ""
+        note = (
+            f"{prefix}Mode: approval_required. Omit ``confirm_token`` to preview; "
+            "pass it with the same args after explicit user approval."
+        )
+    else:
+        note = (
+            "Mode: approval_not_required. Executes immediately without a preview "
+            "or confirmation token."
+        )
+    marker = "\n\nArgs:"
+    if marker in base_doc:
+        head, tail = base_doc.split(marker, 1)
+        return inspect.cleandoc(f"{head}\n{note}{marker}{tail}")
+    return inspect.cleandoc(f"{base_doc}\n{note}")
+
+
+def _format_write_parameters(base_params: dict, mode: str) -> dict:
+    """Expose ``confirm_token`` only when the active mode uses preview tokens."""
+    params = copy.deepcopy(base_params)
+    if mode == confirmation.APPROVAL_NOT_REQUIRED:
+        props = params.get("properties")
+        if isinstance(props, dict):
+            props.pop("confirm_token", None)
+        if isinstance(params.get("required"), list):
+            params["required"] = [item for item in params["required"] if item != "confirm_token"]
+    return params
+
+
 def _register(fn, annotations: ToolAnnotations):
     """Register `fn` (its docstring dedented, since only Python 3.13+ does that
     itself) and slim its parameter schema."""
-    mcp.tool(description=inspect.cleandoc(fn.__doc__ or ""), annotations=annotations,
+    base_doc = inspect.cleandoc(fn.__doc__ or "")
+    mcp.tool(description=base_doc, annotations=annotations,
              structured_output=False)(fn)
     tool = mcp._tool_manager.get_tool(fn.__name__)
     tool.parameters = _slim_schema(tool.parameters)
+    if annotations.read_only_hint is False:
+        _WRITE_TOOL_BASES[fn.__name__] = (base_doc, copy.deepcopy(tool.parameters))
     return fn
+
+
+def _sync_mode(active: str) -> str:
+    """Refresh server instructions and write tool descriptions/schemas to match
+    ``active`` without re-parsing configuration."""
+    global INSTRUCTIONS
+    INSTRUCTIONS = build_instructions(active)
+    mcp._lowlevel_server.instructions = INSTRUCTIONS
+    for name, (base_doc, base_params) in _WRITE_TOOL_BASES.items():
+        tool = mcp._tool_manager.get_tool(name)
+        tool.description = _format_write_description(name, base_doc, active)
+        tool.parameters = _format_write_parameters(base_params, active)
+    return active
+
+
+def configure_confirmation_mode(mode: Optional[str] = None, *, source: str = confirmation.MODE_ENV) -> str:
+    """Configure the active write confirmation mode and refresh server
+    instructions and write tool descriptions/schemas to match."""
+    return _sync_mode(confirmation.set_mode(mode, source=source))
 
 
 def _tool(fn=None, *, annotations: ToolAnnotations = ONLINE):
@@ -593,6 +674,9 @@ _tool(annotations=WRITE)(api.tool_errors("picture", full=True)(seller.upload_ima
 _tool(api.tool_errors("messages")(seller.get_messages))
 _tool(annotations=WRITE)(api.tool_errors("message", full=True)(seller.send_message))
 
+_BOOT_ENV_MODE = os.environ.get(confirmation.MODE_ENV)
+_sync_mode(confirmation.get_mode())
+
 
 def main(argv: Optional[list[str]] = None) -> None:
     """Serve over streamable HTTP, or over stdio with ``--stdio``. The
@@ -600,10 +684,28 @@ def main(argv: Optional[list[str]] = None) -> None:
     parser = argparse.ArgumentParser(description="Kleinanzeigen MCP server")
     parser.add_argument("--stdio", action="store_true",
                         help="speak MCP over stdin/stdout instead of serving HTTP")
-    if parser.parse_args(argv).stdio:
+    parser.add_argument(
+        "--confirmation-mode",
+        default=None,
+        help=(
+            f"write confirmation mode: {confirmation.APPROVAL_REQUIRED} (default) or "
+            f"{confirmation.APPROVAL_NOT_REQUIRED}; overrides {confirmation.MODE_ENV}"
+        ),
+    )
+    args = parser.parse_args(argv)
+    if args.confirmation_mode is not None:
+        active_mode = configure_confirmation_mode(args.confirmation_mode, source="--confirmation-mode")
+    else:
+        env_mode = os.environ.get(confirmation.MODE_ENV)
+        if env_mode != _BOOT_ENV_MODE:
+            active_mode = configure_confirmation_mode(env_mode, source=confirmation.MODE_ENV)
+        else:
+            active_mode = confirmation.get_mode()
+    if args.stdio:
         # stdout carries the protocol; the log already goes to stderr
+        logger.info("Starting kleinanzeigen-mcp server on stdio (confirmation_mode=%s)", active_mode)
         mcp.run("stdio")
     else:
         url = f"http://{HOST}:{PORT}{MCP_PATH}"
-        logger.info("Starting kleinanzeigen-mcp server on %s", url)
+        logger.info("Starting kleinanzeigen-mcp server on %s (confirmation_mode=%s)", url, active_mode)
         mcp.run("streamable-http", host=HOST, port=PORT, streamable_http_path=MCP_PATH)

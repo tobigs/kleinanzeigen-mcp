@@ -1,8 +1,9 @@
 """Seller tools: your own ads and your own messages.
 
-Reads and writes are separate functions. A write called without
-``confirm_token`` returns a preview and a token and does not call the mutating
-endpoint; it runs only when the same arguments come back with that token (see
+Reads and writes are separate functions. Write confirmation behavior is
+configured via ``KLEINANZEIGEN_CONFIRMATION_MODE`` (default
+``approval_required``: preview + one-use ``confirm_token``; optional
+``approval_not_required``: direct writes without a preview token; see
 ``confirmation``). Field rules are read
 from the public posting schema ``GET /api/ads/metadata/{category}.json`` rather
 than a fixed list, because that document is what the API publishes and it
@@ -984,8 +985,6 @@ async def create_listing(
     schema marks required. ``price_type`` is SPECIFIED_AMOUNT, PLEASE_CONTACT or
     FREE when the category has a price. ``attributes`` maps a schema key to one
     value. ``picture_urls`` come from ``upload_images``.
-    Call without ``confirm_token`` first for a preview and a token; pass the
-    token back with the same arguments only after the user explicitly approves.
 
     Args:
         category: Category id or name.
@@ -1060,9 +1059,7 @@ async def update_listing(
     """Change one of your ads. Omitted fields (category, location, contact,
     pictures, shipping, buy_now, attributes) are kept. ``picture_urls``
     replaces all pictures; ``shipping`` and ``buy_now`` (as in
-    ``create_listing``) replace theirs. Preview shows old and new values.
-    Call without ``confirm_token`` first for a preview and a token; pass the
-    token back with the same arguments only after the user explicitly approves.
+    ``create_listing``) replace theirs.
 
     Args:
         ad_id: One of your ad ids.
@@ -1180,8 +1177,6 @@ async def _state_change(ad_id: int, state: str, action: str, confirm_token: Opti
 
 async def pause_listing(ad_id: int, *, confirm_token: Optional[str] = None) -> dict:
     """Take one of your ads offline. Reversible with ``activate_listing``.
-    Call without ``confirm_token`` first for a preview and a token; pass the
-    token back with the same arguments only after the user explicitly approves.
 
     Args:
         ad_id: One of your ad ids.
@@ -1191,8 +1186,6 @@ async def pause_listing(ad_id: int, *, confirm_token: Optional[str] = None) -> d
 
 async def activate_listing(ad_id: int, *, confirm_token: Optional[str] = None) -> dict:
     """Put a paused ad back online.
-    Call without ``confirm_token`` first for a preview and a token; pass the
-    token back with the same arguments only after the user explicitly approves.
 
     Args:
         ad_id: One of your ad ids.
@@ -1202,8 +1195,6 @@ async def activate_listing(ad_id: int, *, confirm_token: Optional[str] = None) -
 
 async def delete_listing(ad_id: int, *, confirm_token: Optional[str] = None) -> dict:
     """Permanently delete one of your ads; it cannot be activated again.
-    Call without ``confirm_token`` first for a preview and a token; pass the
-    token back with the same arguments only after the user explicitly approves.
 
     Args:
         ad_id: One of your ad ids.
@@ -1273,8 +1264,6 @@ async def upload_images(paths: list[str], *, confirm_token: Optional[str] = None
     """Upload JPEG, PNG, GIF or WebP files and return their hosted URLs and
     link variants for ``create_listing`` or ``update_listing``. Needs no user
     token. ``KA_UPLOAD_ROOTS`` limits readable directories.
-    Call without ``confirm_token`` first for a preview and a token; pass the
-    token back with the same arguments only after the user explicitly approves.
 
     Args:
         paths: Local image files, at most 10.
@@ -1428,8 +1417,6 @@ async def send_message(
     """Reply in a thread, or write the first message on an ad. Kleinanzeigen
     may refuse a message with a phone number or email; that refusal is
     returned as-is.
-    Call without ``confirm_token`` first for a preview and a token; pass the
-    token back with the same arguments only after the user explicitly approves.
 
     Args:
         text: The message.
